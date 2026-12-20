@@ -3,12 +3,9 @@ use std::ops::Range;
 use pg_query::{NodeEnum, ParserOptions};
 
 const NO_STATEMENT: &str = "Place the cursor in a SQL statement.";
-const ADD_SEMICOLONS: &str =
-    "Cannot resolve statement boundaries. Add semicolons between commands.";
+const SPLIT_CONTINUATION: &str = "A blank line splits a possible SQL continuation. Remove it or add a semicolon between commands.";
 const STREAMING_COPY: &str = "Streaming COPY FROM STDIN and COPY TO STDOUT are not supported.";
-const MAX_CUTS: usize = 64;
-const MAX_SPLIT_PARSES: usize = 512;
-const MAX_SPLIT_BYTES: usize = 2 * 1024 * 1024;
+const ONE_COMMAND: &str = "Select only one SQL command.";
 
 #[derive(Debug)]
 pub struct Analysis {
@@ -47,7 +44,7 @@ impl Analysis {
 
 /// Analyze once per document revision and session string setting.
 pub fn analyze(sql: &str, standard_strings: bool) -> Analysis {
-    let tokens = lex(sql, standard_strings);
+    let (tokens, _) = lex(sql, standard_strings);
     let mut regions = Vec::new();
     let mut start = 0;
     let mut last_terminator = None;
@@ -158,9 +155,16 @@ pub fn selection(
     let text = sql
         .get(range.clone())
         .ok_or_else(|| "Selection does not match the SQL buffer.".to_string())?;
-    let tokens = lex(text, standard_strings);
+    let (tokens, _) = lex(text, standard_strings);
     if let Some(token) = tokens.iter().find(|token| !token.closed) {
         return Err(unclosed_message(sql, token, range.start));
+    }
+    if blocks(text, &tokens)
+        .filter(|block| block.iter().any(Token::is_sql))
+        .nth(1)
+        .is_some()
+    {
+        return Err(ONE_COMMAND.to_string());
     }
     match parse_one(text, standard_strings)? {
         Command::Runnable => Ok(range),
@@ -184,7 +188,7 @@ fn parse_one(sql: &str, standard_strings: bool) -> Result<Command, String> {
     let raw = match parsed.protobuf.stmts.as_slice() {
         [raw] => raw,
         [] => return Err(NO_STATEMENT.to_string()),
-        _ => return Err("Select only one SQL command.".to_string()),
+        _ => return Err(ONE_COMMAND.to_string()),
     };
     match raw.stmt.as_ref().and_then(|node| node.node.as_ref()) {
         Some(NodeEnum::CopyStmt(copy)) if copy.filename.is_empty() && !copy.is_program => {
@@ -196,147 +200,111 @@ fn parse_one(sql: &str, standard_strings: bool) -> Result<Command, String> {
 }
 
 fn resolve(sql: &str, tokens: &[Token], standard_strings: bool, out: &mut Vec<Region>) {
-    if let Some(token) = tokens.iter().find(|token| !token.closed) {
-        let start = source_span(sql, tokens).map_or(token.range.start, |range| range.start);
-        out.push(Region {
-            start,
-            last_caret: sql.len(),
-            target: Err(unclosed_message(sql, token, 0)),
-        });
-        return;
-    }
-
-    let Some(whole) = source_span(sql, tokens) else {
-        return;
-    };
-    let initial_error = match parse_one(&sql[whole.clone()], standard_strings) {
-        Ok(command) => {
-            out.push(region(whole, command));
-            return;
-        }
-        Err(error) => error,
-    };
-
-    let mut cuts = vec![0];
-    let mut prev_sql = false;
-    for (idx, pair) in tokens.windows(2).enumerate() {
-        prev_sql |= pair[0].is_sql();
-        if prev_sql && pair[1].depth == 0 && blank_gap(sql, &pair[0], &pair[1]) {
-            cuts.push(idx + 1);
-            prev_sql = false;
-            if cuts.len() > MAX_CUTS + 1 {
-                break;
+    let mut previous = None::<(usize, bool, bool)>;
+    for block in blocks(sql, tokens) {
+        let unclosed = block.iter().find(|token| !token.closed);
+        let Some(range) =
+            source_span(sql, block).or_else(|| unclosed.map(|token| token.range.clone()))
+        else {
+            continue;
+        };
+        let parsed = match unclosed {
+            Some(token) => Err(unclosed_message(sql, token, 0)),
+            None => parse_one(&sql[range.clone()], standard_strings),
+        };
+        let valid = parsed.is_ok();
+        let starts_command = block
+            .iter()
+            .find(|token| token.is_sql())
+            .is_none_or(|first| starts_command(sql, first));
+        let mut current = region(range, parsed);
+        if let Some((index, previous_valid, previous_starts_command)) = previous {
+            let left = &mut out[index];
+            // A detached clause must not turn a filtered command into a broader one.
+            if (!starts_command && !valid)
+                || (!previous_valid && !previous_starts_command)
+                || ((!previous_valid || !starts_command)
+                    && valid
+                    && parse_one(&sql[left.start..current.last_caret], standard_strings).is_ok())
+            {
+                left.target = Err(SPLIT_CONTINUATION.to_string());
+                if unclosed.is_none() {
+                    current.target = Err(SPLIT_CONTINUATION.to_string());
+                }
             }
         }
+        previous = Some((out.len(), valid, starts_command));
+        out.push(current);
     }
-
-    let error = if cuts.len() == 1 {
-        initial_error
-    } else if cuts.len() > MAX_CUTS + 1 {
-        ADD_SEMICOLONS.to_string()
-    } else {
-        cuts.push(tokens.len());
-        match solve(sql, tokens, &cuts, |text| parse_one(text, standard_strings)) {
-            Ok(regions) => {
-                out.extend(regions);
-                return;
-            }
-            Err(error) => error,
-        }
-    };
-    out.push(Region {
-        start: whole.start,
-        last_caret: whole.end,
-        target: Err(error),
-    });
 }
 
-fn solve(
-    sql: &str,
-    tokens: &[Token],
-    cuts: &[usize],
-    parse: impl Fn(&str) -> Result<Command, String>,
-) -> Result<Vec<Region>, String> {
-    #[derive(Clone)]
-    struct Path {
-        commands: usize,
-        unique: bool,
-        next: usize,
-        span: Range<usize>,
-        command: Command,
-    }
-
-    let goal = cuts.len() - 1;
-    let mut paths: Vec<Option<Path>> = vec![None; goal];
-    let (mut parses, mut bytes) = (0, 0_usize);
-
-    // Each edge between two cuts is considered once. The suffix is already
-    // resolved, so equal-cost paths can be detected without enumerating them.
-    for i in (0..goal).rev() {
-        for j in i + 1..=goal {
-            if i == 0 && j == goal {
-                continue;
-            }
-            let (commands, unique) = if j == goal {
-                (1, true)
-            } else if let Some(path) = &paths[j] {
-                (path.commands + 1, path.unique)
-            } else {
-                continue;
-            };
-            if paths[i]
-                .as_ref()
-                .is_some_and(|best| commands > best.commands)
-            {
-                continue;
-            }
-            let Some(span) = source_span(sql, &tokens[cuts[i]..cuts[j]]) else {
-                continue;
-            };
-            parses += 1;
-            bytes = bytes.saturating_add(span.len());
-            if parses > MAX_SPLIT_PARSES || bytes > MAX_SPLIT_BYTES {
-                return Err(ADD_SEMICOLONS.to_string());
-            }
-            let Ok(command) = parse(&sql[span.clone()]) else {
-                continue;
-            };
-            if let Some(best) = &mut paths[i]
-                && best.commands == commands
-            {
-                best.unique = false;
-                continue;
-            }
-            paths[i] = Some(Path {
-                commands,
-                unique,
-                next: j,
-                span,
-                command,
-            });
-        }
-    }
-
-    if !paths[0].as_ref().is_some_and(|path| path.unique) {
-        return Err(ADD_SEMICOLONS.to_string());
-    }
-    let mut pieces = Vec::new();
-    let mut idx = 0;
-    while let Some(Some(path)) = paths.get(idx) {
-        pieces.push(region(path.span.clone(), path.command));
-        idx = path.next;
-    }
-    Ok(pieces)
+fn starts_command(sql: &str, token: &Token) -> bool {
+    // FETCH and WITH can also open a trailing clause.
+    token.kind == Kind::Word
+        && [
+            "ABORT",
+            "ALTER",
+            "ANALYZE",
+            "BEGIN",
+            "CALL",
+            "CHECKPOINT",
+            "CLOSE",
+            "CLUSTER",
+            "COMMENT",
+            "COMMIT",
+            "COPY",
+            "CREATE",
+            "DEALLOCATE",
+            "DECLARE",
+            "DELETE",
+            "DISCARD",
+            "DO",
+            "DROP",
+            "END",
+            "EXECUTE",
+            "EXPLAIN",
+            "GRANT",
+            "IMPORT",
+            "INSERT",
+            "LISTEN",
+            "LOAD",
+            "LOCK",
+            "MERGE",
+            "MOVE",
+            "NOTIFY",
+            "PREPARE",
+            "REASSIGN",
+            "REFRESH",
+            "REINDEX",
+            "RELEASE",
+            "RESET",
+            "REVOKE",
+            "ROLLBACK",
+            "SAVEPOINT",
+            "SECURITY",
+            "SELECT",
+            "SET",
+            "SHOW",
+            "START",
+            "TABLE",
+            "TRUNCATE",
+            "UNLISTEN",
+            "UPDATE",
+            "VACUUM",
+            "VALUES",
+        ]
+        .iter()
+        .any(|word| sql[token.range.clone()].eq_ignore_ascii_case(word))
 }
 
-fn region(range: Range<usize>, command: Command) -> Region {
+fn region(range: Range<usize>, command: Result<Command, String>) -> Region {
     Region {
         start: range.start,
         last_caret: range.end,
-        target: match command {
+        target: command.and_then(|command| match command {
             Command::Runnable => Ok(range),
             Command::StreamingCopy => Err(STREAMING_COPY.to_string()),
-        },
+        }),
     }
 }
 
@@ -376,10 +344,11 @@ fn has_newline(text: &str) -> bool {
 }
 
 fn blank_gap(sql: &str, left: &Token, right: &Token) -> bool {
-    let gap = &sql[left.range.end..right.range.start];
-    let Some(newline) = gap.find(['\r', '\n']) else {
-        return false;
-    };
+    blank_line_start(&sql[left.range.end..right.range.start]).is_some()
+}
+
+fn blank_line_start(gap: &str) -> Option<usize> {
+    let newline = gap.find(['\r', '\n'])?;
     let rest = &gap[newline..];
     let width = if rest.starts_with("\r\n") { 2 } else { 1 };
     matches!(
@@ -388,6 +357,56 @@ fn blank_gap(sql: &str, left: &Token, right: &Token) -> bool {
             .find(|b| !matches!(b, b' ' | b'\t')),
         Some(b'\r' | b'\n')
     )
+    .then_some(newline + width)
+}
+
+fn blocks<'a>(sql: &'a str, tokens: &'a [Token]) -> impl Iterator<Item = &'a [Token]> {
+    let mut start = 0;
+    (1..=tokens.len()).filter_map(move |end| {
+        if end == tokens.len()
+            || (tokens[end].depth == 0 && blank_gap(sql, &tokens[end - 1], &tokens[end]))
+        {
+            let block = &tokens[start..end];
+            start = end;
+            Some(block)
+        } else {
+            None
+        }
+    })
+}
+
+pub(super) fn completion_span(sql: &str, caret: usize, standard_strings: bool) -> Range<usize> {
+    let (tokens, depth) = lex(sql, standard_strings);
+    let mut start = 0;
+    let mut previous_end = 0;
+    for token in &tokens {
+        if token.depth == 0
+            && let Some(offset) = blank_line_start(&sql[previous_end..token.range.start])
+        {
+            let boundary = previous_end + offset;
+            if caret < boundary {
+                return start..boundary;
+            }
+            start = boundary;
+        }
+        if token.kind == Kind::Terminator {
+            if caret <= token.range.start {
+                return start..token.range.start;
+            }
+            start = token.range.end;
+        }
+        previous_end = token.range.end;
+    }
+    if depth == 0
+        && let Some(offset) = blank_line_start(&sql[previous_end..])
+    {
+        let boundary = previous_end + offset;
+        if caret < boundary {
+            return start..boundary;
+        }
+        start = boundary;
+    }
+    start..sql.len()
 }
 
 fn unclosed_message(sql: &str, token: &Token, offset: usize) -> String {
@@ -420,7 +439,7 @@ fn unclosed_message(sql: &str, token: &Token, offset: usize) -> String {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Kind {
+enum Kind {
     Word,
     QuotedIdentifier,
     String,
@@ -438,11 +457,11 @@ impl Kind {
 }
 
 #[derive(Debug)]
-pub(super) struct Token {
-    pub range: Range<usize>,
-    pub kind: Kind,
-    pub closed: bool,
-    pub depth: usize,
+struct Token {
+    range: Range<usize>,
+    kind: Kind,
+    closed: bool,
+    depth: usize,
 }
 
 impl Token {
@@ -451,9 +470,9 @@ impl Token {
     }
 }
 
-pub(super) fn lex(sql: &str, standard_strings: bool) -> Vec<Token> {
+fn lex(sql: &str, standard_strings: bool) -> (Vec<Token>, usize) {
     let b = sql.as_bytes();
-    let mut tokens = Vec::new();
+    let mut tokens = Vec::<Token>::new();
     let mut i = 0;
     let mut parens = 0_usize;
     let mut atomic = Vec::<usize>::new();
@@ -469,6 +488,15 @@ pub(super) fn lex(sql: &str, standard_strings: bool) -> Vec<Token> {
         }
         let start = i;
         let depth = parens + atomic.len();
+        if depth == 0
+            && let Some(previous) = tokens.last()
+            && blank_line_start(&sql[previous.range.end..start]).is_some()
+        {
+            preceding_begin = false;
+            command_prefix.clear();
+            create_rule = false;
+            create_routine = false;
+        }
         let (kind, closed) = match &b[i..] {
             [b'-', b'-', ..] => {
                 i = line_end(sql, i);
@@ -592,7 +620,7 @@ pub(super) fn lex(sql: &str, standard_strings: bool) -> Vec<Token> {
             depth,
         });
     }
-    tokens
+    (tokens, parens + atomic.len())
 }
 
 fn identifier_start(b: u8) -> bool {
@@ -669,8 +697,7 @@ mod tests {
     #[test]
     fn spec_example_targets_exactly_four_statements() {
         let first = "-- Recent requests\nSELECT id, 'a;b' AS label\nFROM requests\nORDER BY id DESC\nLIMIT 10";
-        let update =
-            "UPDATE requests\nSET status = 'approved'\n\nWHERE id = 42\nRETURNING id, status;";
+        let update = "UPDATE requests\nSET status = 'approved'\n-- Keep the filter.\nWHERE id = 42\nRETURNING id, status;";
         let sql = format!("{first}\n\n{update}\n\nSELECT 1; SELECT 2; -- second result");
         let analysis = analyze(&sql, true);
         assert_eq!(analysis.regions.len(), 4);
@@ -730,7 +757,7 @@ mod tests {
     }
 
     #[test]
-    fn blank_lines_follow_postgres_grammar_and_do_not_remove_filters() {
+    fn blank_lines_split_top_level_sql_without_detaching_continuations() {
         let sql = "SELECT (\r\n \t\r\n  42\r\n)\r\n\r\nSELECT 2;\nUPDATE t SET v=1\n\nWHERE";
         let analysis = analyze(sql, true);
         assert_eq!(
@@ -739,10 +766,27 @@ mod tests {
         );
         let select = span(sql, "SELECT 2;");
         assert_eq!(analysis.target(select.start), Ok(select));
-        assert!(analysis.target(span(sql, "UPDATE").start).is_err());
-        assert!(analysis.target(sql.len()).is_err());
-        let whole = "SELECT id\n\nFROM t\n\nWHERE id = 2\n\nORDER BY id\n\nLIMIT 1";
-        assert_eq!(analyze(whole, true).target(0), Ok(0..whole.len()));
+        for sql in [
+            "UPDATE t SET v=1\n\nWHERE",
+            "UPDATE t SET v=1\n\n-- The filter\nWHERE id=2;",
+            "DELETE FROM t\n\n-- Isolated comment\n\nWHERE id=2",
+            "WITH ids AS (SELECT 2)\n\nDELETE FROM t WHERE id IN (SELECT * FROM ids)",
+            "INSERT INTO t\n\nSELECT 1",
+            "CREATE TABLE t AS SELECT 1\n\nWITH NO DATA",
+        ] {
+            let analysis = analyze(sql, true);
+            assert_eq!(
+                analysis.target(0),
+                Err(SPLIT_CONTINUATION.to_string()),
+                "{sql}"
+            );
+            assert_eq!(
+                analysis.target(sql.len()),
+                Err(SPLIT_CONTINUATION.to_string()),
+                "{sql}"
+            );
+            assert!(selection(sql, 0..sql.len(), true).is_err(), "{sql}");
+        }
         let comment = "SELECT 1\n\n-- orphan\n\nSELECT 2";
         assert_eq!(analyze(comment, true).target(0), Ok(0..8));
         assert!(
@@ -750,6 +794,33 @@ mod tests {
                 .target(span(comment, "-- orphan").start)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn blank_line_regions_are_independent_of_unfinished_commands() {
+        let first = "SELECT 'é' -- first";
+        let second = "-- next\r\nSELECT 2";
+        let sql = format!("{first}\r\n \t\r\n{second}\r\n\r\nSELECT 'unfinished");
+        let analysis = analyze(&sql, true);
+        assert_eq!(analysis.target(0), Ok(span(&sql, first)));
+        assert_eq!(
+            analysis.target(span(&sql, "-- next").start),
+            Ok(span(&sql, second))
+        );
+        assert_eq!(
+            analysis.target(first.len() + 2),
+            Err(NO_STATEMENT.to_string())
+        );
+        assert!(
+            analysis
+                .target(sql.len())
+                .unwrap_err()
+                .starts_with("Unclosed string literal")
+        );
+
+        let sql = "SELECT 1\n\nSELECT * FROM";
+        assert_eq!(analyze(sql, true).target(0), Ok(0..8));
+        assert!(analyze(sql, true).target(sql.len()).is_err());
     }
 
     #[test]
@@ -839,36 +910,11 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_partitions_fail_and_a_unique_shortest_path_wins() {
-        let sql = "a\n\nb\n\nc";
-        let tokens = lex(sql, true);
-        let cuts = [0, 1, 2, 3];
-        let grammar = |text: &str| match text {
-            "a" | "b" | "c" | "a\n\nb" | "b\n\nc" => Ok(Command::Runnable),
-            _ => Err("Invalid".to_string()),
-        };
-        assert_eq!(
-            solve(sql, &tokens, &cuts, grammar).unwrap_err(),
-            ADD_SEMICOLONS
-        );
-        let result = solve(sql, &tokens, &cuts, |text| {
-            if text == "a\n\nb" {
-                Err("Invalid".to_string())
-            } else {
-                grammar(text)
-            }
-        })
-        .expect("one shortest path");
-        assert_eq!(result.len(), 2);
-        assert_eq!(result[1].target, Ok(3..7));
-    }
-
-    #[test]
-    fn split_budget_fails_closed_for_the_entire_region() {
-        let sql = ["SELECT 1"; MAX_CUTS + 2].join("\n\n");
-        assert_eq!(
-            analyze(&sql, true).target(0),
-            Err(ADD_SEMICOLONS.to_string())
-        );
+    fn targets_many_blank_line_separated_commands() {
+        let sql = ["SELECT 1"; 100].join("\n\n");
+        let analysis = analyze(&sql, true);
+        assert_eq!(analysis.regions.len(), 100);
+        assert_eq!(analysis.target(0), Ok(0..8));
+        assert_eq!(analysis.target(sql.len()), Ok(sql.len() - 8..sql.len()));
     }
 }

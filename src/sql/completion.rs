@@ -1,3 +1,4 @@
+use super::boundaries::completion_span;
 use std::{collections::BTreeMap, ops::Range};
 
 #[derive(Default, Debug, Clone)]
@@ -317,59 +318,6 @@ impl<'a> Lexed<'a> {
 
 fn keyword(token: Option<&&Token<'_>>, choices: &[&str]) -> bool {
     token.is_some_and(|token| choices.iter().any(|word| token.keyword(word)))
-}
-
-fn blank_line(gap: &str) -> bool {
-    let mut lines = gap.split('\n');
-    lines.next();
-    let mut lines = lines.peekable();
-    while let Some(line) = lines.next() {
-        if lines.peek().is_some() && line.trim_matches([' ', '\t', '\r']).is_empty() {
-            return true;
-        }
-    }
-    false
-}
-
-fn statement<'a>(sql: &str, tokens: &'a Tokens<'a>, caret: usize) -> &'a Tokens<'a> {
-    let mut start = 0;
-    let mut previous_end = 0;
-    for (i, token) in tokens.iter().enumerate() {
-        if token.symbol(b';') {
-            if caret <= token.range.start {
-                return &tokens[start..i];
-            }
-            start = i + 1;
-        } else if i > start
-            && keyword(Some(token), COMMANDS)
-            && blank_line(&sql[previous_end..token.range.start])
-            && !keyword(
-                tokens.get(i - 1),
-                &["ALL", "AS", "DISTINCT", "EXCEPT", "INTERSECT", "UNION"],
-            )
-            && !(token.keyword("SELECT")
-                && keyword(tokens.get(start), &["INSERT", "EXPLAIN", "CREATE"])
-                && !tokens[start..i].iter().any(|t| t.keyword("SELECT")))
-            && !(token.keyword("SET")
-                && keyword(tokens.get(start), &["UPDATE"])
-                && !tokens[start..i].iter().any(|t| t.keyword("SET")))
-            && !(token.keyword("VALUES")
-                && keyword(tokens.get(start), &["INSERT"])
-                && !tokens[start..i].iter().any(|t| t.keyword("VALUES")))
-            && !with_header(&tokens[start..i])
-        {
-            if caret < token.range.start {
-                return &tokens[start..i];
-            }
-            start = i;
-        }
-        previous_end = token.range.end;
-    }
-    &tokens[start..]
-}
-
-fn with_header(tokens: &Tokens<'_>) -> bool {
-    keyword(tokens.first(), &["WITH"]) && split_with(tokens).1 == tokens.len()
 }
 
 struct Cte {
@@ -1233,12 +1181,16 @@ pub fn complete(
     if !sql.is_char_boundary(caret) {
         return Vec::new();
     }
+    let span = completion_span(sql, caret, standard_strings);
+    let offset = span.start;
+    let sql = &sql[span];
+    let caret = caret - offset;
     let lexed = lex(sql, caret, standard_strings);
     if lexed.suppressed || lexed.suppressed_boundary {
         return Vec::new();
     }
     let root_items = lexed.items(0);
-    let root = statement(sql, &root_items, caret);
+    let root = root_items.as_slice();
     let physical = lexed.group_at(caret);
     let local_items = lexed.items(physical);
     let local = if physical == 0 { root } else { &local_items };
@@ -1322,6 +1274,10 @@ pub fn complete(
             .then_with(|| a.replacement.cmp(&b.replacement))
     });
     suggestions.dedup();
+    for suggestion in &mut suggestions {
+        suggestion.range.start += offset;
+        suggestion.range.end += offset;
+    }
     suggestions
 }
 
@@ -1665,12 +1621,12 @@ mod tests {
             &["order_total"],
         );
         assert_labels(
-            "SELECT * FROM accounts\n\nWHERE ▏",
+            "SELECT * FROM accounts\n-- Still the same query.\nWHERE ▏",
             &["account_name", "NULL"],
             &["order_total"],
         );
         assert_labels(
-            "UPDATE accounts\n\nSET ▏",
+            "UPDATE accounts\n-- Assign new values.\nSET ▏",
             &["account_name"],
             &["order_total"],
         );
@@ -1678,6 +1634,37 @@ mod tests {
             "SELECT * FROM accounts ORDER B▏",
             &["BY"],
             &["BETWEEN", "account_name"],
+        );
+    }
+
+    #[test]
+    fn blank_lines_reset_completion_before_the_next_command_is_finished() {
+        assert_eq!(labels("SELECT * FROM orders\n\nSEL▏"), ["SELECT"]);
+        assert_labels(
+            "SELECT * FROM orders\n-- End of the first query.\n\n▏",
+            &["SELECT", "UPDATE"],
+            &["WHERE", "order_total"],
+        );
+        assert_eq!(
+            apply(
+                "SELECT 'é' FROM orders\r\n \t\r\n-- Next query\r\nSELECT ac▏ FROM accounts",
+                "account_name"
+            ),
+            "SELECT 'é' FROM orders\r\n \t\r\n-- Next query\r\nSELECT account_name FROM accounts"
+        );
+        assert_labels(
+            "SELECT ▏ FROM accounts /*\n\nnot a separator */\n\nSELECT * FROM orders",
+            &["account_name"],
+            &["order_total"],
+        );
+        assert_labels(
+            "SELECT * FROM accounts WHERE EXISTS (\n\nSELECT ▏ FROM orders)",
+            &["order_total"],
+            &["account_name"],
+        );
+        assert_eq!(
+            labels("SELECT * FROM accounts\n\nWHERE ▏"),
+            Vec::<String>::new()
         );
     }
 

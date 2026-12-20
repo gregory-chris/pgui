@@ -31,19 +31,19 @@ On normal close or quit, save the editor text and selection, latest displayed re
 
 **⌘Enter and Run invoke the same action.** Both use the editor’s saved selection or caret, even after the Run button receives focus. The shortcut is inactive while the connection manager is open.
 
-With a nonempty selection, use exactly the selected text, in either selection direction. Send it unchanged only if it is one complete PostgreSQL command on its own. If the selection is incomplete, contains more than one command, or is only comments or whitespace, show an inline error and dispatch nothing. Never expand the selection or fall back to the caret. The selection takes the place of the active-statement highlight.
+With a nonempty selection, use exactly the selected text, in either selection direction. Send it unchanged only if it contains one complete PostgreSQL command in one SQL block. If the selection is incomplete, crosses a blank line between SQL blocks, contains more than one command, or is only comments or whitespace, show an inline error and dispatch nothing. Never expand the selection or fall back to the caret. The selection takes the place of the active-statement highlight.
 
 ### Boundaries with no selection
 
 Scan from the beginning of the buffer so a caret inside a multiline string or comment inherits the correct context. On Run, use the same computed source range for the highlight and execution. Editing the buffer, moving the caret or making a selection clears the statement highlight.
 
 1. A semicolon in ordinary SQL ends the current statement. Support several statements on one line. Ignore empty segments between repeated semicolons.
-2. A blank line ends an unterminated statement when the next SQL token starts a new command. A line containing only spaces or tabs counts as blank. A single newline between nonblank lines keeps the statement together. Treat LF and CRLF identically.
-3. Preserve blank lines inside parentheses and within a continuing statement. In particular, keep a following `WHERE`, `RETURNING`, `JOIN`, `ORDER BY` or `LIMIT` attached. The final statement may end at the end of the buffer.
+2. A blank line ends an unterminated SQL block. A line containing only spaces or tabs counts as blank. A single newline between nonblank lines keeps the statement together. Treat LF and CRLF identically.
+3. Preserve blank lines inside parentheses and SQL routine bodies. If a top-level blank line detaches a possible continuation such as `WHERE`, `RETURNING`, `JOIN`, `ORDER BY` or `LIMIT`, block execution of the affected statements. The final statement may end at the end of the buffer.
 4. Ignore separators inside single-quoted strings, escape strings such as `E'…'`, double-quoted identifiers, dollar-quoted bodies with matching tags, `--` line comments and nested `/* … */` comments. Handle doubled quotes and escape sequences. Preserve the original SQL and comments when sending the statement.
 5. A comment-only line is distinct from a blank line. Attach leading comments to the following SQL in the same block. A trailing same-line comment after a terminator belongs visually to the preceding statement. Standalone comment blocks have no runnable SQL.
 
-**Implementation rule for blank lines.** Within each semicolon-delimited region, first try parsing the whole region as one PostgreSQL statement. If valid, keep it whole. Otherwise try splitting at eligible blank lines, accepting a split only if each nonempty SQL block parses as one complete statement. Prefer the fewest splits. If multiple equally valid interpretations remain, ask the user to add semicolons. If a region with candidate splits cannot be resolved, show a syntax or boundary error and send nothing from that region. An invalid region elsewhere must not block a clearly delimited valid statement. Use a PostgreSQL-compatible parser such as Rust’s `pg_query` for this check. Cache ranges by document revision.
+**Implementation rule for blank lines.** Split each semicolon-delimited region at top-level blank lines before parsing. Validate each block as one complete PostgreSQL statement and report a boundary error if an adjacent block could be a detached continuation. An invalid block elsewhere must not block a clearly delimited valid statement. Use a PostgreSQL-compatible parser such as Rust’s `pg_query` for this check. Cache ranges by document revision.
 
 ### Caret positions
 
@@ -69,14 +69,14 @@ LIMIT 10
 
 UPDATE requests
 SET status = 'approved'
-
+-- Keep the filter with the update.
 WHERE id = 42
 RETURNING id, status;
 
 SELECT 1; SELECT 2; -- second result
 ```
 
-The buffer contains four statements. The blank line after `LIMIT 10` separates the first two. The blank line before `WHERE` stays inside the update. Running from `SET` includes the filter and `RETURNING`. Running from the final comment returns only `2`.
+The buffer contains four statements. The blank line after `LIMIT 10` separates the first two. The comment-only line before `WHERE` stays inside the update. Running from `SET` includes the filter and `RETURNING`. Running from the final comment returns only `2`.
 
 ### SQL autocomplete
 
@@ -236,7 +236,7 @@ Start implementation planning with a macOS feasibility check: choose a minimum s
 - [ ] Select one command in a multi-statement buffer, in both directions. Run it with the shortcut and button and confirm the exact selection is sent once. Confirm empty SQL, incomplete selections and multiple selected commands dispatch nothing without falling back to the caret.
 - [ ] Exercise whitespace-only lines, CRLF, Unicode, repeated semicolons, nested comments and a dollar-quoted function body containing blank lines and semicolons.
 - [ ] With Run and ⌘Enter, verify that each of two separating blank lines targets its adjacent statement. With only one separating blank line, verify the app clears the highlight, shows “Place the cursor in a SQL statement.”, and sends nothing.
-- [ ] Verify that a blank line before a write filter keeps the filter attached. An ambiguous or incomplete block must never cause a partial write.
+- [ ] Verify that a blank line before a write filter blocks execution, and a comment-only line keeps the filter attached. An ambiguous or incomplete block must never cause a partial write.
 - [ ] Check the autocomplete examples with the caret in the middle and at the end of unfinished SQL. Verify the no-source fallback, schema-qualified and quoted names, alias scoping, and that an unresolved source never suggests unrelated columns.
 - [ ] Restore or select a saved profile and verify table suggestions appear after the background catalog load, before any Run.
 - [ ] Accept suggestions with Enter and Tab, including with a partial identifier before the caret, and dismiss them with Escape. Verify Tab keeps its normal behavior without a popup, accepting never executes SQL, ⌘Enter still runs, and strings and comments never show a popup.
