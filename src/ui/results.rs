@@ -494,6 +494,40 @@ impl ResultGrid {
             _ => None,
         }
     }
+
+    fn initial_width(&self, col: usize) -> gpui::Pixels {
+        let rows = self.snapshot.rows.len();
+        let samples = rows.min(128);
+        let mut length = estimated_columns(&self.snapshot.columns[col].name);
+        for sample in 0..samples {
+            let value = self.cell(sample * (rows - 1) / (samples - 1).max(1), col);
+            let label = self
+                .boolean_label(col, value)
+                .map(|(label, _)| label)
+                .or(value)
+                .unwrap_or("NULL");
+            length = length.max(estimated_columns(label));
+        }
+        px((length as f32 * self.font * 0.65 + 28.).clamp(56., 600.))
+    }
+}
+
+fn estimated_columns(text: &str) -> usize {
+    let mut line = 0;
+    let mut widest = 0;
+    for ch in text.chars().take(128) {
+        if matches!(ch, '\r' | '\n') {
+            line = 0;
+        } else {
+            line += match ch {
+                '\t' => 4,
+                ch if ch.is_ascii() => 1,
+                _ => 2,
+            };
+            widest = widest.max(line);
+        }
+    }
+    widest
 }
 
 impl TableDelegate for ResultGrid {
@@ -507,9 +541,9 @@ impl TableDelegate for ResultGrid {
 
     fn column(&self, col: usize, _: &App) -> Column {
         Column::new(col.to_string(), self.snapshot.columns[col].name.clone())
-            .width(px(160.))
+            .width(self.initial_width(col))
             .min_width(px(56.))
-            .max_width(px(1000.))
+            .max_width(px(600.))
             .resizable(true)
     }
 
@@ -556,7 +590,7 @@ impl TableDelegate for ResultGrid {
             .when_some(boolean, |cell, (_, truth)| {
                 let theme = cx.theme();
                 let tint = if truth { theme.success } else { theme.danger };
-                cell.text_color(theme.foreground.blend(tint.opacity(0.35)))
+                cell.text_color(theme.foreground.blend(tint.opacity(0.75)))
             })
             .child(label)
     }

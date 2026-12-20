@@ -222,6 +222,7 @@ impl Workspace {
         if let Some(error) = this.storage_error.clone() {
             this.feedback("Could not load connections", Some(error), None, window, cx);
         }
+        this.load_initial_catalog(window, cx);
         this
     }
 
@@ -530,19 +531,33 @@ impl Workspace {
     }
 
     fn refresh_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running
-            || self.catalog_loading
-            || self.transaction != Transaction::Idle
-            || self.session_id.is_none()
-        {
+        if self.running || self.catalog_loading || self.in_transaction() {
             return;
         }
-        let Some(receiver) = self
-            .worker
-            .as_ref()
-            .and_then(|worker| worker.catalog().ok())
-        else {
+        if self.worker.is_none() {
+            let Some(profile) = self.profile().cloned() else {
+                return;
+            };
+            match Worker::spawn(profile) {
+                Ok(worker) => self.worker = Some(worker),
+                Err(error) => {
+                    self.catalog_status = Some(error);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        let Some(worker) = self.worker.as_ref() else {
             return;
+        };
+        let receiver = match worker.catalog() {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                self.reset_session(cx);
+                self.catalog_status = Some(error);
+                cx.notify();
+                return;
+            }
         };
         let attempted = self.catalog_attempted;
         self.catalog_attempted = true;
@@ -558,8 +573,23 @@ impl Workspace {
                 }
                 this.catalog_loading = false;
                 match event {
-                    Ok(CatalogRefresh::Loaded(catalog)) => {
-                        this.catalog = Arc::new(catalog);
+                    Ok(CatalogRefresh::Ready {
+                        catalog,
+                        session_id,
+                        standard_strings,
+                    }) => {
+                        if this.session_id != Some(session_id) {
+                            this.session_id = Some(session_id);
+                            this.transaction = Transaction::Idle;
+                            if this.standard_strings != standard_strings {
+                                this.standard_strings = standard_strings;
+                                this.reanalyze(window, cx);
+                            }
+                        }
+                        match catalog {
+                            Ok(catalog) => this.catalog = Arc::new(catalog),
+                            Err(error) => this.catalog_status = Some(error),
+                        }
                         this.dismiss_completion(cx);
                         this.provider
                             .set(this.standard_strings, this.catalog.clone());
@@ -658,6 +688,7 @@ impl Workspace {
                 self.reanalyze(window, cx);
             }
             self.feedback("Ready", None, None, window, cx);
+            self.load_initial_catalog(window, cx);
         }
         cx.notify();
     }
@@ -824,7 +855,7 @@ impl Render for Workspace {
             .collect::<Vec<_>>();
         let selected_id = self.store.last_selected_id.clone();
         let can_refresh =
-            !blocked && !self.catalog_loading && self.transaction == Transaction::Idle;
+            !blocked && !self.catalog_loading && !self.in_transaction() && self.profile().is_some();
         let selector = (!connections.is_empty()).then(|| {
             toolbar_button("connection", label)
                 .disabled(blocked || self.in_transaction() || self.storage_error.is_some())

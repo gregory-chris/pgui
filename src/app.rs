@@ -38,7 +38,11 @@ enum Request {
 
 pub enum CatalogRefresh {
     Skipped,
-    Loaded(Catalog),
+    Ready {
+        catalog: Result<Catalog, String>,
+        session_id: u64,
+        standard_strings: bool,
+    },
     Failed(String),
     Disconnected,
 }
@@ -73,6 +77,18 @@ impl Worker {
                                 let _ = response.try_send(CatalogRefresh::Skipped);
                                 continue;
                             }
+                            if session.is_none() {
+                                match Session::connect(&profile) {
+                                    Ok(live) => {
+                                        session_id = session_id.wrapping_add(1);
+                                        session = Some(live);
+                                    }
+                                    Err(error) => {
+                                        let _ = response.try_send(CatalogRefresh::Failed(error));
+                                        continue;
+                                    }
+                                }
+                            }
                             let event = match &mut session {
                                 None => CatalogRefresh::Disconnected,
                                 Some(live) if live.status() == Transaction::Disconnected => {
@@ -85,8 +101,11 @@ impl Worker {
                                             session = None;
                                             CatalogRefresh::Disconnected
                                         }
-                                        Ok(catalog) => CatalogRefresh::Loaded(catalog),
-                                        Err(error) => CatalogRefresh::Failed(error),
+                                        catalog => CatalogRefresh::Ready {
+                                            catalog,
+                                            session_id,
+                                            standard_strings: live.standard_strings(),
+                                        },
                                     }
                                 }
                                 _ => CatalogRefresh::Skipped,
