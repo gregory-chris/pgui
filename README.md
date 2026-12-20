@@ -52,6 +52,6 @@ bash scripts/test-postgres.sh postgresql@18
 
 For keg-only bottles that need it, the script temporarily links their bootstrap data and modules into the Homebrew prefix.
 
-The v0.1.0 local checks passed 35 unit tests and four disposable-server integration tests each on PostgreSQL 15 and 18, including an exact-selection write that was not replayed by JSON rendering or export. Formatting, strict Clippy and dependency policy checks passed. The signed arm64 bundle launched on macOS 26 with a clean profile directory and without Homebrew library path overrides.
+The v0.1.1 local checks passed 35 unit tests and four disposable-server integration tests each on PostgreSQL 15 and 18, including an exact-selection write that was not replayed by JSON rendering or export. Formatting, strict Clippy and dependency policy checks passed. The signed arm64 bundle launched on macOS 26 with a clean profile directory and without Homebrew library path overrides. A window capture verified toolbar labels, editor line numbers and the empty results state.
 
 The macOS 15 floor has not been verified. The interactive checks in the product specification, including shortcuts, completion placement, resizing at 1024×768 and the native save dialog, still need a manual pass.
