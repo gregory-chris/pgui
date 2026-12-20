@@ -124,7 +124,7 @@ pub struct Workspace {
     provider: Provider,
     analysis: Option<(Arc<str>, Arc<Analysis>)>,
     analysis_work: Option<Task<()>>,
-    decorated: Option<Range<usize>>,
+    highlighted_caret: Option<usize>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -177,7 +177,14 @@ impl Workspace {
                     }
                 },
             ),
-            cx.observe_in(&editor, window, |this, _, _, cx| this.decorate(cx)),
+            cx.observe_in(&editor, window, |this, editor, _, cx| {
+                let editor = editor.read(cx);
+                if this.highlighted_caret.is_some_and(|caret| {
+                    editor.cursor() != caret || !editor.selected_range().is_empty()
+                }) {
+                    this.clear_run_highlight(cx);
+                }
+            }),
         ];
         let weak = cx.entity().downgrade();
         let for_menu = weak.clone();
@@ -233,7 +240,7 @@ impl Workspace {
             provider,
             analysis: None,
             analysis_work: None,
-            decorated: None,
+            highlighted_caret: None,
             _subscriptions: subscriptions,
         };
         if let Some(state) = saved {
@@ -287,9 +294,7 @@ impl Workspace {
 
     fn reanalyze(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.analysis = None;
-        if self.decorated.take().is_some() {
-            self.range_overlay.set(Vec::new(), cx);
-        }
+        self.clear_run_highlight(cx);
         let rope = self.editor.read(cx).text().clone();
         let revision = self.revision;
         let settings = self.standard_strings;
@@ -299,36 +304,31 @@ impl Workspace {
             let result = cx
                 .background_spawn(async move { analyze(rope, settings) })
                 .await;
-            let _ = view.update_in(cx, |this, _, cx| {
+            let _ = view.update_in(cx, |this, _, _| {
                 if this.revision == revision && this.standard_strings == settings {
                     this.analysis = Some(result);
-                    this.decorate(cx);
                 }
             });
         }));
     }
 
-    fn decorate(&mut self, cx: &mut Context<Self>) {
+    fn clear_run_highlight(&mut self, cx: &mut Context<Self>) {
+        if self.highlighted_caret.take().is_some() {
+            self.range_overlay.set(Vec::new(), cx);
+        }
+    }
+
+    fn highlight_run(&mut self, caret: usize, range: Range<usize>, cx: &mut Context<Self>) {
         let editor = self.editor.read(cx);
-        let range = self.analysis.as_ref().and_then(|(_, analysis)| {
-            editor
-                .selected_range()
-                .is_empty()
-                .then(|| analysis.target(editor.cursor()).ok())
-                .flatten()
-        });
-        if self.decorated != range {
-            self.decorated = range.clone();
+        if editor.cursor() == caret && editor.selected_range().is_empty() {
+            self.highlighted_caret = Some(caret);
             let color = cx.theme().primary.opacity(0.13);
             self.range_overlay.set(
-                range
-                    .into_iter()
-                    .map(|range| {
-                        RangeDecoration::new(range)
-                            .with_style(RangeDecorationStyle::Fill)
-                            .with_color(color)
-                    })
-                    .collect(),
+                vec![
+                    RangeDecoration::new(range)
+                        .with_style(RangeDecorationStyle::Fill)
+                        .with_color(color),
+                ],
                 cx,
             );
         }
@@ -355,9 +355,11 @@ impl Workspace {
         self.dismiss_completion(cx);
         self.editor
             .update(cx, |editor, cx| editor.focus(window, cx));
+        self.clear_run_highlight(cx);
         self.error_overlay.set(Vec::new(), cx);
         let editor = self.editor.read(cx);
         let selection = editor.selected_range();
+        let uses_caret = selection.is_empty();
         let caret = editor.cursor();
         let rope = editor.text().clone();
         let revision = self.revision;
@@ -377,7 +379,7 @@ impl Workspace {
         cx.spawn_in(window, async move |view, cx| {
             let target = cx
                 .background_spawn(async move {
-                    let (document, source) = if selection.is_empty() {
+                    let (document, source) = if uses_caret {
                         let (document, analysis) =
                             cached.unwrap_or_else(|| analyze(rope, standard_strings));
                         let source = analysis.target(caret)?;
@@ -404,6 +406,12 @@ impl Workspace {
                     return Err("Stopped before dispatch.".into());
                 }
                 let receiver = target.and_then(|run| {
+                    if uses_caret
+                        && this.revision == revision
+                        && this.standard_strings == standard_strings
+                    {
+                        this.highlight_run(caret, run.source.clone(), cx);
+                    }
                     if this.worker.is_none() {
                         this.worker = Some(Worker::spawn(profile.clone())?);
                     }

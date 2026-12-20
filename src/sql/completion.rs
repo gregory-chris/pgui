@@ -824,8 +824,10 @@ fn scan(tokens: &Tokens<'_>) -> Scan {
 
 struct Fragment {
     range: Range<usize>,
+    caret: usize,
     prefix: String,
     quoted: bool,
+    word: String,
     qualifiers: Vec<String>,
     before: usize,
 }
@@ -839,8 +841,10 @@ impl Fragment {
         });
         let mut fragment = Self {
             range: caret..caret,
+            caret,
             prefix: String::new(),
             quoted: false,
+            word: String::new(),
             qualifiers: Vec::new(),
             before: caret,
         };
@@ -860,6 +864,9 @@ impl Fragment {
                     inner.replace("\"\"", "\"")
                 }
             } else {
+                if caret < token.range.end {
+                    fragment.word = token.text.to_lowercase();
+                }
                 prefix.to_lowercase()
             };
         }
@@ -890,11 +897,23 @@ impl Fragment {
         }
     }
 
-    fn push(&self, suggestions: &mut Vec<Suggestion>, label: String, replacement: String) {
+    fn push(
+        &self,
+        suggestions: &mut Vec<Suggestion>,
+        name: &str,
+        label: String,
+        replacement: String,
+    ) {
+        // An unquoted suffix may belong to a neighboring identifier.
+        let end = if self.quoted || self.word == name.to_lowercase() {
+            self.range.end
+        } else {
+            self.caret
+        };
         suggestions.push(Suggestion {
             label,
             replacement,
-            range: self.range.clone(),
+            range: self.range.start..end,
         });
     }
 }
@@ -986,6 +1005,7 @@ fn add_relations(
                 if fragment.matches(&cte.name) {
                     fragment.push(
                         suggestions,
+                        &cte.name,
                         cte.name.clone(),
                         quoted(&cte.name, fragment.quoted),
                     );
@@ -1006,6 +1026,7 @@ fn add_relations(
         if fragment.matches(&relation.name) {
             fragment.push(
                 suggestions,
+                &relation.name,
                 relation.name.clone(),
                 quoted(&relation.name, fragment.quoted),
             );
@@ -1053,7 +1074,7 @@ fn add_columns(
     for (column, bindings) in columns {
         let insertion = quoted(&column, fragment.quoted);
         if bindings.len() <= 1 || !fragment.qualifiers.is_empty() {
-            fragment.push(suggestions, column, insertion);
+            fragment.push(suggestions, &column, column.clone(), insertion);
         } else {
             for binding in bindings {
                 let Some(name) = binding.qualifier() else {
@@ -1080,6 +1101,7 @@ fn add_columns(
                 }
                 fragment.push(
                     suggestions,
+                    &column,
                     format!("{column} ({display})"),
                     format!("{qualifier}.{insertion}"),
                 );
@@ -1132,7 +1154,7 @@ fn add_keywords(
     let mut add = |words: &[&str]| {
         for &word in words {
             if fragment.matches(word) {
-                fragment.push(suggestions, word.to_owned(), word.to_owned());
+                fragment.push(suggestions, word, word.to_owned(), word.to_owned());
             }
         }
     };
@@ -1423,10 +1445,10 @@ mod tests {
     }
 
     #[test]
-    fn uses_left_prefix_right_suffix_and_sources_on_both_sides() {
+    fn uses_left_prefix_and_sources_on_both_sides() {
         assert_eq!(
             apply(
-                "SELECT a.ac▏c_typo FROM accounts AS a JOIN orders o ON a.id = o.id",
+                "SELECT a.ac▏count_name FROM accounts AS a JOIN orders o ON a.id = o.id",
                 "account_name",
             ),
             "SELECT a.account_name FROM accounts AS a JOIN orders o ON a.id = o.id"
@@ -1442,10 +1464,7 @@ mod tests {
             &["id"],
         );
         assert_eq!(
-            apply(
-                "SELECT i▏d_ FROM accounts a JOIN orders o ON true",
-                "id (o)"
-            ),
+            apply("SELECT i▏d FROM accounts a JOIN orders o ON true", "id (o)"),
             "SELECT o.id FROM accounts a JOIN orders o ON true"
         );
         assert_eq!(
@@ -1453,7 +1472,7 @@ mod tests {
                 "SELECT * FROM accounts a JOIN orders o ON a.ac▏typo = o.id",
                 "account_name"
             ),
-            "SELECT * FROM accounts a JOIN orders o ON a.account_name = o.id"
+            "SELECT * FROM accounts a JOIN orders o ON a.account_nametypo = o.id"
         );
         assert_eq!(
             labels("SELECT unknown.▏ FROM accounts a JOIN orders o ON true"),
@@ -1474,9 +1493,52 @@ mod tests {
     }
 
     #[test]
+    fn preserves_an_adjacent_identifier_after_the_caret() {
+        let catalog = Catalog {
+            search_path: vec!["public".into()],
+            relations: vec![Relation {
+                schema: "public".into(),
+                name: "employees".into(),
+                columns: vec!["company_id".into(), "employee_id".into()],
+            }],
+        };
+        for (marked, expected) in [
+            (
+                "SELECT comp▏employee_id FROM ",
+                "SELECT company_idemployee_id FROM ",
+            ),
+            (
+                "SELECT comp▏employee_id FROM employees",
+                "SELECT company_idemployee_id FROM employees",
+            ),
+            (
+                "SELECT e.comp▏employee_id FROM employees e",
+                "SELECT e.company_idemployee_id FROM employees e",
+            ),
+            (
+                "SELECT comp▏any_id, employee_id FROM employees",
+                "SELECT company_id, employee_id FROM employees",
+            ),
+        ] {
+            let (mut sql, caret) = fixture(marked);
+            let suggestions = complete(&sql, caret, true, &catalog);
+            assert_eq!(suggestions.len(), 1);
+            let choice = &suggestions[0];
+            assert_eq!(choice.label, "company_id");
+            if marked.contains("▏employee_id") {
+                assert_eq!(choice.range.end, caret);
+            }
+            sql.replace_range(choice.range.clone(), &choice.replacement);
+            assert_eq!(sql, expected);
+        }
+        let (sql, caret) = fixture("SELECT comp▏employee_id FROM missing");
+        assert!(complete(&sql, caret, true, &catalog).is_empty());
+    }
+
+    #[test]
     fn honors_quoted_prefixes_and_postgresql_insertion() {
         assert_eq!(
-            apply("SELECT CAS▏e FROM accounts", "CaseName"),
+            apply("SELECT CAS▏eName FROM accounts", "CaseName"),
             "SELECT \"CaseName\" FROM accounts"
         );
         assert_eq!(
@@ -1491,7 +1553,7 @@ mod tests {
         );
         assert_eq!(
             apply("SELECT se▏l FROM accounts", "select"),
-            "SELECT \"select\" FROM accounts"
+            "SELECT \"select\"l FROM accounts"
         );
     }
 
@@ -1519,7 +1581,7 @@ mod tests {
         );
         assert_eq!(
             apply(
-                "INSERT INTO accounts (id, ac▏ct) VALUES (1, 'a')",
+                "INSERT INTO accounts (id, ac▏count_name) VALUES (1, 'a')",
                 "account_name"
             ),
             "INSERT INTO accounts (id, account_name) VALUES (1, 'a')"

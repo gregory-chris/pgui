@@ -569,14 +569,21 @@ fn manual_catalog_refresh_uses_the_live_idle_session() {
     let refresh = || worker.catalog().unwrap().recv_blocking().unwrap();
     assert!(matches!(refresh(), CatalogRefresh::Disconnected));
     let initial = run("SELECT 1");
-    assert!(matches!(refresh(), CatalogRefresh::Loaded(_)));
+    assert!(matches!(
+        refresh(),
+        CatalogRefresh::Ready { catalog: Ok(_), .. }
+    ));
     assert_eq!(run("BEGIN").session_id, initial.session_id);
     run("CREATE TEMP TABLE fixture_catalog (only_here int)")
         .result
         .unwrap();
     assert!(matches!(refresh(), CatalogRefresh::Skipped));
     run("COMMIT").result.unwrap();
-    let CatalogRefresh::Loaded(catalog) = refresh() else {
+    let CatalogRefresh::Ready {
+        catalog: Ok(catalog),
+        ..
+    } = refresh()
+    else {
         panic!("catalog refresh failed")
     };
     assert!(
@@ -590,7 +597,11 @@ fn manual_catalog_refresh_uses_the_live_idle_session() {
         .unwrap_err();
     assert!(matches!(refresh(), CatalogRefresh::Disconnected));
     assert_ne!(run("SELECT 1").session_id, initial.session_id);
-    let CatalogRefresh::Loaded(catalog) = refresh() else {
+    let CatalogRefresh::Ready {
+        catalog: Ok(catalog),
+        ..
+    } = refresh()
+    else {
         panic!("catalog refresh failed")
     };
     assert!(

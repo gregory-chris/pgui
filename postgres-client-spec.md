@@ -2,7 +2,7 @@
 
 **Version 1 · Rust + GPUI · Implementation specification**
 
-A single window lets the user keep several SQL statements in one editor, run selected SQL or the statement under the caret, and inspect or download the latest result. The active connection and the exact SQL about to run should always be visible.
+A single window lets the user keep several SQL statements in one editor, run selected SQL or the statement under the caret, and inspect or download the latest result. The active connection stays visible, and Run highlights the targeted statement when there is no selection.
 
 Rust and GPUI are required for v1. macOS is the primary target and the only platform in scope for v1.
 
@@ -11,7 +11,7 @@ Rust and GPUI are required for v1. macOS is the primary target and the only plat
 | Area | Controls and behavior |
 | --- | --- |
 | Toolbar | Saved connection dropdown with **Refresh Catalog**, **Manage Connections…**, flexible space, **Run ⌘↩**, and **Stop** while a query is running. Show the active profile name and expose the database and host in its tooltip. |
-| Upper pane | Multiline monospaced SQL editor with line numbers, PostgreSQL syntax highlighting, scrolling and an active-statement highlight when there is no selection. |
+| Upper pane | Multiline monospaced SQL editor with line numbers, PostgreSQL syntax highlighting, scrolling and a statement highlight on Run when there is no selection. |
 | Divider | Drag vertically to resize. **Reset Panel Sizes** restores the default 40% editor / 60% results split, subject to pane minimums. |
 | Lower pane | A compact outcome line with the connection name and elapsed time. Show **Table / JSON** and **Download Results…** when the result has columns. Display the data, command confirmation or error below. |
 
@@ -35,7 +35,7 @@ With a nonempty selection, use exactly the selected text, in either selection di
 
 ### Boundaries with no selection
 
-Scan from the beginning of the buffer so a caret inside a multiline string or comment inherits the correct context. Use the same computed source range for the highlight and execution.
+Scan from the beginning of the buffer so a caret inside a multiline string or comment inherits the correct context. On Run, use the same computed source range for the highlight and execution. Editing the buffer, moving the caret or making a selection clears the statement highlight.
 
 1. A semicolon in ordinary SQL ends the current statement. Support several statements on one line. Ignore empty segments between repeated semicolons.
 2. A blank line ends an unterminated statement when the next SQL token starts a new command. A line containing only spaces or tabs counts as blank. A single newline between nonblank lines keeps the statement together. Treat LF and CRLF identically.
@@ -92,7 +92,7 @@ The editor must offer PostgreSQL keywords (including reserved words), table and 
 
 Use the innermost recognizable query scope. For v1, support base tables and views, schema-qualified names, aliases and joins. CTEs and derived tables can offer columns whose names are apparent from the SQL; inferring an unresolved output shape is out of scope. When a source or qualifier is present but cannot be resolved, omit guessed columns from unrelated tables. Use the broad column fallback only when no source is known and no source reference is present.
 
-Open the popup while typing an identifier and provide an explicit **Show Completions** editor command for an empty prefix. Match unquoted prefixes case-insensitively and quote inserted identifiers as required by PostgreSQL. Quoted identifier prefixes match case-sensitively. Do not offer completions inside strings or comments. Use ↑/↓ to select, Enter or Tab to accept, and Escape to dismiss. Acceptance replaces the current identifier fragment, preserves the rest of the statement, and never executes SQL. With the popup open, ⌘Enter dismisses it and runs the statement without accepting a suggestion.
+Open the popup while typing an identifier and provide an explicit **Show Completions** editor command for an empty prefix. Match unquoted prefixes case-insensitively and quote inserted identifiers as required by PostgreSQL. Quoted identifier prefixes match case-sensitively. Do not offer completions inside strings or comments. Use ↑/↓ to select, Enter or Tab to accept, and Escape to dismiss. Acceptance replaces the typed fragment and preserves text to the right of the caret unless it completes the same unquoted identifier or is inside the current quoted identifier. Acceptance does not insert separators or execute SQL. With the popup open, ⌘Enter dismisses it and runs the statement without accepting a suggestion.
 
 Load catalog metadata asynchronously once per live connection, starting when a saved profile is selected or restored, or at the first idle opportunity after reconnecting with Run. Until metadata is available, offer context-appropriate keywords only. Use the session’s search path to resolve unqualified names; explicit schema prefixes can reach accessible relations outside that path. After schema or search-path changes, use **Refresh Catalog** in the connection dropdown while the session is idle. No periodic refresh runs. While a transaction is open, use the last snapshot. Keep the previous snapshot on refresh failure unless the connection was lost. Clear it on profile switch or session loss, and ignore stale completion responses if the connection, buffer revision or caret has changed. Metadata work must not block typing, overwrite query results or interfere with user transactions.
 
