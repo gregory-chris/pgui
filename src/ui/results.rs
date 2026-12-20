@@ -182,7 +182,7 @@ impl ResultsPane {
         }
 
         self.generation = self.generation.wrapping_add(1);
-        self.error = error.map(|message| Self::text_state(message, self.wrap, window, cx));
+        self.error = error.map(|message| Self::text_state(message, None, self.wrap, window, cx));
         self.snapshot = if self.error.is_some() { None } else { snapshot };
         self.json = JsonView::Unloaded;
         self.save_error = None;
@@ -337,16 +337,21 @@ impl ResultsPane {
 
     fn text_state(
         text: impl Into<SharedString>,
+        language: Option<&'static str>,
         wrap: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<EditorState> {
         cx.new(|cx| {
-            EditorState::new(window, cx)
+            let state = EditorState::new(window, cx)
                 .line_number(false)
                 .folding(false)
                 .soft_wrap(wrap)
-                .default_value(text)
+                .default_value(text);
+            match language {
+                Some(language) => state.language(language),
+                None => state,
+            }
         })
     }
 
@@ -373,7 +378,7 @@ impl ResultsPane {
                 let move_focus = pane.focus.is_focused(window) && pane.view == View::Json;
                 pane.json = match result {
                     Ok((json, stripes)) => {
-                        let text = Self::text_state(json, pane.wrap, window, cx);
+                        let text = Self::text_state(json, None, pane.wrap, window, cx);
                         text.update(cx, |editor, cx| {
                             editor
                                 .create_line_decorations_collection(std::rc::Rc::new(stripes), cx);
@@ -382,6 +387,7 @@ impl ResultsPane {
                     }
                     Err(error) => JsonView::Failed(Self::text_state(
                         format!("Could not display JSON: {error}"),
+                        None,
                         pane.wrap,
                         window,
                         cx,
@@ -520,6 +526,7 @@ impl ResultsPane {
             return;
         };
         let format_json = cell.is_some() && matches!(column.oid, 114 | 3802);
+        let language = inspector_language(column.oid, cell.as_deref());
         let column_name: SharedString = column.name.clone().into();
         let value = if format_json {
             ""
@@ -527,7 +534,7 @@ impl ResultsPane {
             cell.as_deref().unwrap_or("NULL")
         };
         let value: SharedString = value.to_owned().into();
-        let editor = Self::text_state(value, self.wrap, window, cx);
+        let editor = Self::text_state(value, language, self.wrap, window, cx);
         editor.update(cx, |editor, _| {
             editor.set_scrollbar_renderer(Some(std::rc::Rc::new(|context, _, _| {
                 Scrollbar::new(&context)
@@ -1275,6 +1282,27 @@ impl TableDelegate for ResultGrid {
     }
 }
 
+fn inspector_language(oid: u32, value: Option<&str>) -> Option<&'static str> {
+    let raw = value?;
+    if matches!(oid, 114 | 3802) {
+        return Some("json");
+    }
+    let trimmed = raw.trim();
+    if matches!(oid, 20 | 21 | 23 | 700 | 701 | 1700) {
+        return serde_json::from_str::<&serde_json::value::RawValue>(trimmed)
+            .is_ok()
+            .then_some("json");
+    }
+    if trimmed.len() <= 2 * 1024 * 1024
+        && ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+            || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+        && serde_json::from_str::<&serde_json::value::RawValue>(trimmed).is_ok()
+    {
+        return Some("json");
+    }
+    None
+}
+
 fn preview(value: &str, json: bool, wrap: bool) -> String {
     const DISPLAY_LIMIT: usize = 512;
     const SCAN_LIMIT: usize = 8192;
@@ -1326,7 +1354,7 @@ fn format_tsv_cell(value: &str) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ResultGrid, format_tsv_cell, preview};
+    use super::{ResultGrid, format_tsv_cell, inspector_language, preview};
     use crate::results::{Column, Snapshot};
     use std::sync::Arc;
 
@@ -1425,5 +1453,21 @@ mod tests {
         let preview = preview(&"💡".repeat(1024), false, true);
         assert!(preview.ends_with('…'));
         assert_eq!(preview.chars().count(), 129);
+    }
+
+    #[test]
+    fn inspector_language_highlights_json_and_numbers() {
+        assert_eq!(inspector_language(114, Some(r#"{"a":1}"#)), Some("json"));
+        assert_eq!(inspector_language(3802, Some("true")), Some("json"));
+        assert_eq!(inspector_language(114, None), None);
+        assert_eq!(inspector_language(23, Some("42")), Some("json"));
+        assert_eq!(inspector_language(701, Some("NaN")), None);
+        assert_eq!(
+            inspector_language(25, Some(r#" {"k": [1, 2]} "#)),
+            Some("json")
+        );
+        assert_eq!(inspector_language(25, Some("[1, 2, 3]")), Some("json"));
+        assert_eq!(inspector_language(25, Some("{not json}")), None);
+        assert_eq!(inspector_language(25, Some("plain text")), None);
     }
 }
