@@ -1,0 +1,11 @@
+---
+description: Safe Rust and responsive GPUI conventions
+alwaysApply: true
+---
+
+# Rust and GPUI
+
+- Forbid `unsafe` in app crates with `#![forbid(unsafe_code)]`. Use safe library APIs for native integrations, including libpq.
+- Handle fallible input, I/O and UI actions with `Result` and actionable errors. Don't use `unwrap`, `expect` or `panic!` for recoverable failures.
+- Keep blocking I/O and expensive work off the UI thread. Return owned data and update GPUI entities via their context; discard stale or canceled results.
+- Use GPUI actions and focus-scoped key bindings for keyboard and mouse controls. Keep SQL analysis and result conversion independent of GPUI. Enforce rustfmt and Clippy in CI.

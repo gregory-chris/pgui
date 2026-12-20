@@ -1,0 +1,10 @@
+---
+description: Resizable macOS window, panes and table columns
+alwaysApply: true
+---
+
+# Layout and resizing
+
+- Make window, pane and column resizing easy to discover and drag. Enforce minimum window and pane heights and widths and minimum column widths.
+- Keep the app usable on a 1024×768 display with the macOS menu bar and Dock visible.
+- Include a **Reset Panel Sizes** button that restores the 40% editor / 60% results split, subject to pane minimums.

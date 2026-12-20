@@ -1,0 +1,10 @@
+---
+description: Stable releases and security and compatibility checks for dependency changes
+alwaysApply: true
+---
+
+# Dependency audits
+
+- Use the latest stable library releases. If they cannot work together on the supported targets, report the conflict before choosing a fallback. Commit `Cargo.lock`.
+- After every dependency or import change, run `cargo audit` for known vulnerabilities and `cargo deny check` for dependency policy. Review new packages and changed features in the resolved dependency tree.
+- Verify compatibility with a locked build and relevant tests on supported macOS targets, including bundled native libraries when affected. Fix findings and rerun the checks.

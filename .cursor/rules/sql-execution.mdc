@@ -5,6 +5,6 @@ alwaysApply: true
 
 # SQL execution
 
-- Run and ⌘Enter use the same statement range as the highlight. Ambiguous boundaries dispatch nothing; completion never changes what runs.
+- Run and ⌘Enter use the exact nonempty selection first; otherwise they use the highlighted statement. Reject invalid or multi-command selections without falling back. Ambiguous caret boundaries dispatch nothing; completion never changes what runs.
 - Keep libpq on the session worker. Never replay a command after an uncertain dispatch.
-- Use server metadata and one owned result snapshot. Switching Table/JSON never sends SQL.
+- Use server metadata and one owned result snapshot. Switching Table/JSON or downloading results never sends SQL.

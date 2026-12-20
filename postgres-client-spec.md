@@ -2,7 +2,7 @@
 
 **Version 1 · Rust + GPUI · Implementation specification**
 
-A single window lets the user keep several SQL statements in one editor, execute the statement under the caret, and inspect the latest result. The active connection and the exact statement about to run should always be visible.
+A single window lets the user keep several SQL statements in one editor, run selected SQL or the statement under the caret, and inspect or download the latest result. The active connection and the exact SQL about to run should always be visible.
 
 Rust and GPUI are required for v1. macOS is the primary target and the only platform in scope for v1.
 
@@ -11,19 +11,27 @@ Rust and GPUI are required for v1. macOS is the primary target and the only plat
 | Area | Controls and behavior |
 | --- | --- |
 | Toolbar | Saved connection dropdown, **Manage Connections…**, flexible space, **Run ⌘↩**. Show the active profile name and expose the database and host in its tooltip. |
-| Upper pane | Multiline monospaced SQL editor with line numbers, scrolling, standard macOS editing shortcuts and a subtle background highlight over the active statement. |
-| Divider | Drag vertically to resize. Start with 40% of the available height for SQL and 60% for results. |
-| Lower pane | A compact outcome line with the connection name and elapsed time. Place **Table / JSON** on the right when the result has columns. Display the data, command confirmation or error below. |
+| Upper pane | Multiline monospaced SQL editor with line numbers, PostgreSQL syntax highlighting, scrolling and an active-statement highlight when there is no selection. |
+| Divider | Drag vertically to resize. **Reset Panel Sizes** restores the default 40% editor / 60% results split, subject to pane minimums. |
+| Lower pane | A compact outcome line with the connection name and elapsed time. Show **Table / JSON** and **Download Results…** when the result has columns. Display the data, command confirmation or error below. |
+
+Each pane has its own **Decrease Font Size**, **Increase Font Size**, and **Wrap** toggle. Wrap is visual only: SQL and JSON soft-wrap long lines, and the table wraps cell content without changing column widths. When Wrap is off, long lines or cell values remain accessible by scrolling or copying. Results settings apply to both Table and JSON.
+
+The window, panes and table columns are resizable with minimum sizes so their content and controls stay usable. Support displays down to 1024×768, including the space taken by the macOS menu bar and Dock.
 
 Focus the editor on launch. With no saved profiles, show **Add connection…** in the dropdown and disable Run. With saved profiles, restore the last selected profile when available. Otherwise require an explicit choice. Connect on first use.
 
+Use native macOS conventions for focus, menus, save dialogs and shortcuts. Support standard editing and navigation keys, keyboard access to toolbar and modal controls, and a shortcut to move between the editor and results without losing the selection. Typing, scrolling and keyboard navigation must stay responsive during queries, catalog refreshes and result rendering or export.
+
 Keep the editor intact when changing connections. Clear the old result and close the previous session. Keep SQL and results in memory for the current window only.
 
-## 2. Running the statement under the caret
+## 2. Running selected SQL or the statement under the caret
 
-**⌘Enter and Run invoke the same action.** The toolbar button uses the editor’s last caret position, even after the button receives focus. A selection uses its moving end as the caret. Never execute the selected text as a separate script. The shortcut is inactive while the connection manager is open.
+**⌘Enter and Run invoke the same action.** Both use the editor’s saved selection or caret, even after the Run button receives focus. The shortcut is inactive while the connection manager is open.
 
-### Boundaries
+With a nonempty selection, use exactly the selected text, in either selection direction. Send it unchanged only if it is one complete PostgreSQL command on its own. If the selection is incomplete, contains more than one command, or is only comments or whitespace, show an inline error and dispatch nothing. Never expand the selection or fall back to the caret. The selection takes the place of the active-statement highlight.
+
+### Boundaries with no selection
 
 Scan from the beginning of the buffer so a caret inside a multiline string or comment inherits the correct context. Use the same computed source range for the highlight and execution.
 
@@ -85,7 +93,7 @@ Load catalog metadata asynchronously for the active session after the first Run 
 
 ## 3. Execution and feedback
 
-Capture the selected profile, highlighted SQL, editor revision and source offsets when Run fires. Execute one command on a background worker using the selected session. Use libpq’s single-command interface, such as `PQexecParams` with zero parameters and text results. Leave the editor responsive. Show **Running…** and disable repeat execution and connection changes until completion. Restore editor focus without moving the caret.
+Capture the selected profile, exact SQL range (selection or active-statement highlight), editor revision and source offsets when Run fires. Execute one command on a background worker using the selected session. Use libpq’s single-command interface, such as `PQexecParams` with zero parameters and text results. Leave the editor responsive. Show **Running…** and disable repeat execution and connection changes until completion. Restore editor focus without changing the current caret or selection.
 
 Keep one live session for the active profile. Use PostgreSQL’s default autocommit behavior and allow explicit `BEGIN`, `COMMIT` and `ROLLBACK` across runs. Show **In transaction** or **Transaction failed** when applicable. Require the user to end an open transaction before switching, deleting or editing the active connection. On window close, confirm before discarding an open transaction.
 
@@ -107,7 +115,7 @@ A missing count and a count of zero have different meanings. Preserve zero. For 
 
 Translate PostgreSQL error positions to the original editor line and column, accounting for Unicode and the statement’s offset. Mark the location only if the buffer revision still matches. If the connection drops after dispatch, report **Connection lost · Outcome unknown** and never retry automatically. A later manual Run can reconnect.
 
-## 4. Table and JSON views
+## 4. Table and JSON views and downloads
 
 Store one ordered set of column names, PostgreSQL type identifiers and nullable cell values. Both views read this same snapshot. Switching views must never execute SQL again, especially for writes with `RETURNING`. Default to Table and remember the last chosen view for the window.
 
@@ -136,6 +144,15 @@ SELECT 42 AS id, '{"flags":{"active":true}}'::jsonb AS settings,
   }
 ]
 ```
+
+### Download results
+
+**Download Results…** offers **CSV (.csv)** and **JSON (.json)** regardless of the visible view. Use the native macOS save dialog. Export the entire captured result snapshot in row and column order, including rows and columns outside the viewport. Never run SQL to export.
+
+- **CSV:** Write UTF-8 with a header row using the original column names, including duplicates. Quote commas, quotes and line breaks correctly. Write SQL null as an empty field and non-null cells using PostgreSQL text values. A zero-row result still exports its headers.
+- **JSON:** Use the same typed, pretty-printed array as the JSON view, including duplicate-name handling. A zero-row result exports `[]`.
+
+Serialize and write off the UI thread. Canceling the save dialog writes nothing; a write failure reports an inline error and leaves the result available. Do not leave a partial destination file.
 
 Target ordinary interactive result sizes for the first release. Buffer the complete result in memory and generate JSON on demand. Large results can consume substantial memory. Leave row limits under the user’s control through SQL.
 
@@ -198,6 +215,7 @@ Start implementation planning with a macOS feasibility check: choose a minimum s
 - [ ] Create profiles with and without usernames. Restart the app and verify saved values, file permissions and the selected profile.
 - [ ] Test changed credentials before saving. Verify both success and failure leave the active session unchanged.
 - [ ] Run all four statements in the example individually with the shortcut and button. Confirm the same highlighted range and exactly one dispatch each time.
+- [ ] Select one command in a multi-statement buffer, in both directions. Run it with the shortcut and button and confirm the exact selection is sent once. Confirm empty SQL, incomplete selections and multiple selected commands dispatch nothing without falling back to the caret.
 - [ ] Exercise whitespace-only lines, CRLF, Unicode, repeated semicolons, nested comments and a dollar-quoted function body containing blank lines and semicolons.
 - [ ] Verify that a blank line before a write filter keeps the filter attached. An ambiguous or incomplete block must never cause a partial write.
 - [ ] Check the autocomplete examples with the caret in the middle and at the end of unfinished SQL. Verify the no-source fallback, schema-qualified and quoted names, alias scoping, and that an unresolved source never suggests unrelated columns.
@@ -205,7 +223,10 @@ Start implementation planning with a macOS feasibility check: choose a minimum s
 - [ ] Switch between profiles with different schemas while metadata is loading. Verify no names leak across profiles, keyword suggestions work without metadata, and completion refreshes after committed DDL or a search-path change without disrupting an open transaction.
 - [ ] Use a temporary table to test INSERT, UPDATE, DELETE, ALTER TABLE and zero affected rows. Toggle views repeatedly after INSERT RETURNING and verify only one row was inserted.
 - [ ] Check nested JSON, JSON-looking text, duplicate aliases, empty results, SQL null and a high-precision decimal.
+- [ ] Download CSV and JSON from both views. Check headers, duplicate names, quoting, Unicode, offscreen rows and zero-row files. Cancel a save and confirm nothing is written. Toggle views and download after `INSERT … RETURNING`; confirm it ran only once.
+- [ ] At 1024×768, resize the window, panes and columns to their limits and reset the split. Check PostgreSQL syntax colors, pane-local font and wrap controls in the editor and both result views, and keyboard navigation between panes.
 - [ ] Run a slow query and press ⌘Enter repeatedly. Confirm one execution and a responsive window. Verify errors replace old results and a dropped connection causes no automatic replay.
+- [ ] Type, scroll and navigate with the keyboard while catalog work, JSON rendering and result export are in progress. Confirm they do not stall the UI.
 
 ### Technical references
 

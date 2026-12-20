@@ -1,0 +1,9 @@
+---
+description: App version bumps and local reinstall
+alwaysApply: true
+---
+
+# App versioning
+
+- Use `x.y.z`. Only the user changes `x`. Increment `y` by one for a new feature and `z` by one for a bug fix. Leave the other numbers unchanged.
+- After a feature or fix, update the Cargo version, build and reinstall the macOS app locally, and verify the installed bundle reports the new version.
