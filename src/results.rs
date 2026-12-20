@@ -133,7 +133,7 @@ impl Snapshot {
                     JsonCell::Null => output.write_all(b"null")?,
                     JsonCell::Boolean(value) => serde_json::to_writer(&mut output, &value)?,
                     JsonCell::Number(raw) => output.write_all(raw.get().as_bytes())?,
-                    JsonCell::Json(raw) => pretty_embedded_json(&mut output, raw.get())?,
+                    JsonCell::Json(raw) => write_pretty_json(&mut output, raw.get(), 2)?,
                     JsonCell::Text(value) => serde_json::to_writer(&mut output, value)?,
                 }
             }
@@ -227,10 +227,15 @@ fn json_cell(oid: u32, text: Option<&str>) -> Result<JsonCell<'_>, &'static str>
     }
 }
 
-fn pretty_embedded_json(mut output: impl Write, raw: &str) -> io::Result<()> {
+pub fn pretty_cell_json(text: &str) -> Option<String> {
+    let raw = serde_json::from_str::<&RawValue>(text).ok()?;
+    let mut output = Vec::new();
+    write_pretty_json(&mut output, raw.get(), 0).ok()?;
+    String::from_utf8(output).ok()
+}
+
+fn write_pretty_json(mut output: impl Write, raw: &str, mut depth: usize) -> io::Result<()> {
     let mut bytes = raw.bytes().peekable();
-    // The raw fragment starts at a field of an object inside the result array.
-    let mut depth = 2;
     let mut quoted = false;
     let mut escaped = false;
     let is_space = |c: &u8| matches!(c, b' ' | b'\n' | b'\r' | b'\t');
@@ -313,6 +318,25 @@ mod tests {
             affected: None,
             too_large: false,
         }
+    }
+
+    #[test]
+    fn cell_json_pretty_prints_without_rewriting_values() {
+        let raw = r#"{"z":[12345678901234567890.123,{"escaped":"a \"quoted\" value"}],"z":{}}"#;
+        let expected = concat!(
+            "{\n",
+            "  \"z\": [\n",
+            "    12345678901234567890.123,\n",
+            "    {\n",
+            "      \"escaped\": \"a \\\"quoted\\\" value\"\n",
+            "    }\n",
+            "  ],\n",
+            "  \"z\": {}\n",
+            "}"
+        );
+        assert_eq!(pretty_cell_json(raw).as_deref(), Some(expected));
+        assert_eq!(pretty_cell_json("true").as_deref(), Some("true"));
+        assert_eq!(pretty_cell_json("{"), None);
     }
 
     #[test]

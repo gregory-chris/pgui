@@ -1081,6 +1081,9 @@ impl Render for Workspace {
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.split
                                                             .update(cx, |split, _| split.clear());
+                                                        this.output.update(cx, |output, cx| {
+                                                            output.reset_panel_sizes(cx);
+                                                        });
                                                         cx.notify();
                                                     })),
                                                 ),
