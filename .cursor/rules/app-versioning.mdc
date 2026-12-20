@@ -1,5 +1,5 @@
 ---
-description: App version bumps and local reinstall
+description: App version bumps, local reinstall, and commit after features/fixes
 alwaysApply: true
 ---
 
@@ -7,3 +7,4 @@ alwaysApply: true
 
 - Use `x.y.z`. Only the user changes `x`. Increment `y` by one for a new feature and reset `z` to `0` (e.g. `0.15.3` → `0.16.0`). Increment `z` by one for a bug fix. Leave the other numbers unchanged.
 - After a feature or fix, update the Cargo version, build and reinstall the macOS app locally, and verify the installed bundle reports the new version.
+- Then commit the completed work (version bump included). Do not wait for the user to ask.
