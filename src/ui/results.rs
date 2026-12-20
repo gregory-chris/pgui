@@ -6,12 +6,13 @@ use gpui::{
     Styled as _, Window, actions, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Size,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
     input::{Editor, EditorState},
     menu::{DropdownMenu as _, PopupMenuItem},
     table::{Column, DataTable, TableDelegate, TableState},
 };
+use gpui_kit_assets::IconName;
 
 use crate::results::{Format, Snapshot};
 
@@ -367,7 +368,7 @@ impl Render for ResultsPane {
                 Button::new("results-font-decrease")
                     .small()
                     .ghost()
-                    .label("A−")
+                    .icon(Icon::new(IconName::AArrowDown))
                     .accessibility_label("Decrease Result Font Size")
                     .tooltip("Decrease Result Font Size")
                     .disabled(self.font <= MIN_FONT)
@@ -377,7 +378,7 @@ impl Render for ResultsPane {
                 Button::new("results-font-increase")
                     .small()
                     .ghost()
-                    .label("A+")
+                    .icon(Icon::new(IconName::AArrowUp))
                     .accessibility_label("Increase Result Font Size")
                     .tooltip("Increase Result Font Size")
                     .disabled(self.font >= MAX_FONT)
@@ -387,7 +388,9 @@ impl Render for ResultsPane {
                 Button::new("results-wrap")
                     .small()
                     .ghost()
-                    .label("Wrap")
+                    .icon(Icon::new(IconName::TextWrap))
+                    .accessibility_label("Toggle Result Wrap")
+                    .tooltip("Toggle Result Wrap")
                     .selected(self.wrap)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_wrap(window, cx))),
             );
@@ -406,6 +409,7 @@ impl Render for ResultsPane {
                         .child(
                             DataTable::new(table)
                                 .accessibility_label("Query results")
+                                .scrollbar_mode(gpui_component::scroll::ScrollbarMode::Always)
                                 .with_size(Size::Size(px(self.font * 1.3 * lines + 8.)))
                                 .header_row_height(px(self.font * 1.3 + 10.)),
                         )
@@ -482,6 +486,14 @@ impl ResultGrid {
     fn cell(&self, row: usize, col: usize) -> Option<&str> {
         self.snapshot.rows.get(row)?.get(col)?.as_deref()
     }
+
+    fn boolean_label(&self, col: usize, value: Option<&str>) -> Option<(&'static str, bool)> {
+        match (self.snapshot.columns.get(col)?.oid, value) {
+            (16, Some("t")) => Some(("TRUE", true)),
+            (16, Some("f")) => Some(("FALSE", false)),
+            _ => None,
+        }
+    }
 }
 
 impl TableDelegate for ResultGrid {
@@ -524,7 +536,11 @@ impl TableDelegate for ResultGrid {
     ) -> impl IntoElement {
         let value = self.cell(row, col);
         let is_json = matches!(self.snapshot.columns[col].oid, 114 | 3802);
-        let label = value.map_or_else(|| "NULL".to_owned(), |v| preview(v, is_json, self.wrap));
+        let boolean = self.boolean_label(col, value);
+        let label = match boolean {
+            Some((label, _)) => label.to_owned(),
+            None => value.map_or_else(|| "NULL".to_owned(), |v| preview(v, is_json, self.wrap)),
+        };
         div()
             .w_full()
             .min_w_0()
@@ -537,11 +553,20 @@ impl TableDelegate for ResultGrid {
             .when(value.is_none(), |cell| {
                 cell.text_color(cx.theme().muted_foreground)
             })
+            .when_some(boolean, |cell, (_, truth)| {
+                let theme = cx.theme();
+                let tint = if truth { theme.success } else { theme.danger };
+                cell.text_color(theme.foreground.blend(tint.opacity(0.35)))
+            })
             .child(label)
     }
 
     fn cell_label(&self, row: usize, col: usize, _: &App) -> Option<SharedString> {
-        Some(preview(self.cell(row, col).unwrap_or("NULL"), false, false).into())
+        let value = self.cell(row, col);
+        Some(match self.boolean_label(col, value) {
+            Some((label, _)) => label.into(),
+            None => preview(value.unwrap_or("NULL"), false, false).into(),
+        })
     }
 
     fn render_empty(

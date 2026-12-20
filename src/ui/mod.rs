@@ -15,7 +15,7 @@ use gpui::{
     Window, actions, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     input::{
         Copy, Cut, Editor, EditorState, InputEvent, Paste, RangeDecoration,
@@ -24,6 +24,7 @@ use gpui_component::{
     menu::{DropdownMenu as _, PopupMenuItem},
     resizable::{ResizableState, resizable_panel, v_resizable},
 };
+use gpui_kit_assets::IconName;
 use results::ResultsPane;
 use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc, time::Duration};
 
@@ -34,6 +35,7 @@ actions!(
         StopSql,
         SwitchPane,
         ShowSqlCompletions,
+        CompleteOrIndent,
         ManageConnections,
         CloseWindow
     ]
@@ -47,6 +49,11 @@ pub fn init(cx: &mut App) {
             "ctrl-space",
             ShowSqlCompletions,
             Some("Input && mode == editor"),
+        ),
+        KeyBinding::new(
+            "tab",
+            CompleteOrIndent,
+            Some("PgWorkspace > Input && mode == editor"),
         ),
         KeyBinding::new("cmd-.", StopSql, Some("PgWorkspace")),
         KeyBinding::new("cmd-w", CloseWindow, None),
@@ -792,6 +799,10 @@ fn toolbar_button(id: &'static str, text: impl Into<SharedString>) -> Button {
     Button::new(id).label(text).small().outline()
 }
 
+fn toolbar_icon_button(id: &'static str, icon: IconName) -> Button {
+    Button::new(id).icon(Icon::new(icon)).small().outline()
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let blocked = self.running || self.saving || self.confirming_close;
@@ -802,13 +813,7 @@ impl Render for Workspace {
         let selected = self.profile();
         let label = selected
             .map(|profile| profile.name.clone())
-            .unwrap_or_else(|| {
-                if self.store.connections.is_empty() {
-                    "Add connection…".into()
-                } else {
-                    "Choose connection…".into()
-                }
-            });
+            .unwrap_or_else(|| "Choose connection…".into());
         let tooltip = selected
             .map(|profile| format!("{} · {}:{}", profile.database, profile.host, profile.port));
         let connections = self
@@ -820,39 +825,37 @@ impl Render for Workspace {
         let selected_id = self.store.last_selected_id.clone();
         let can_refresh =
             !blocked && !self.catalog_loading && self.transaction == Transaction::Idle;
-        let selector = toolbar_button("connection", label)
-            .disabled(blocked || self.in_transaction() || self.storage_error.is_some())
-            .when_some(tooltip, |button, tooltip| button.tooltip(tooltip));
-        let selector = if connections.is_empty() {
-            gpui::IntoElement::into_any_element(
-                selector.on_click(cx.listener(|this, _, window, cx| this.manage(window, cx))),
-            )
-        } else {
-            gpui::IntoElement::into_any_element(selector.dropdown_menu(move |mut menu, _, _| {
-                for (id, name) in &connections {
+        let selector = (!connections.is_empty()).then(|| {
+            toolbar_button("connection", label)
+                .disabled(blocked || self.in_transaction() || self.storage_error.is_some())
+                .when_some(tooltip, |button, tooltip| button.tooltip(tooltip))
+                .dropdown_menu(move |mut menu, _, _| {
+                    for (id, name) in &connections {
+                        let view = weak.clone();
+                        let checked = selected_id.as_ref() == Some(id);
+                        let id = id.clone();
+                        menu =
+                            menu.item(PopupMenuItem::new(name.clone()).checked(checked).on_click(
+                                move |_, window, cx| {
+                                    if let Some(view) = view.upgrade() {
+                                        view.update(cx, |this, cx| {
+                                            this.select_profile(id.clone(), window, cx)
+                                        });
+                                    }
+                                },
+                            ));
+                    }
                     let view = weak.clone();
-                    let checked = selected_id.as_ref() == Some(id);
-                    let id = id.clone();
-                    menu = menu.item(PopupMenuItem::new(name.clone()).checked(checked).on_click(
-                        move |_, window, cx| {
-                            if let Some(view) = view.upgrade() {
-                                view.update(cx, |this, cx| {
-                                    this.select_profile(id.clone(), window, cx)
-                                });
-                            }
-                        },
-                    ));
-                }
-                let view = weak.clone();
-                menu.item(
-                    PopupMenuItem::new("Refresh Catalog")
-                        .disabled(!can_refresh)
-                        .on_click(move |_, window, cx| {
-                            let _ = view.update(cx, |this, cx| this.refresh_catalog(window, cx));
-                        }),
-                )
-            }))
-        };
+                    menu.item(
+                        PopupMenuItem::new("Refresh Catalog")
+                            .disabled(!can_refresh)
+                            .on_click(move |_, window, cx| {
+                                let _ =
+                                    view.update(cx, |this, cx| this.refresh_catalog(window, cx));
+                            }),
+                    )
+                })
+        });
         let status = match self.transaction {
             Transaction::Active => "In transaction".into(),
             Transaction::Failed => "Transaction failed".into(),
@@ -876,6 +879,22 @@ impl Render for Workspace {
                 if !window.has_active_dialog(cx) {
                     this.editor
                         .update(cx, |editor, cx| editor.show_completions(window, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CompleteOrIndent, window, cx| {
+                use gpui::Focusable as _;
+                let editor = this.editor.read(cx);
+                if editor.focus_handle(cx).is_focused(window) && editor.completion_menu_state().open
+                {
+                    window.dispatch_action(
+                        Box::new(gpui_component::input::Enter {
+                            secondary: false,
+                            shift: false,
+                        }),
+                        cx,
+                    );
+                } else {
+                    window.dispatch_action(Box::new(gpui_component::input::IndentInline), cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &SwitchPane, window, cx| {
@@ -905,7 +924,7 @@ impl Render for Workspace {
                     .px_3()
                     .border_b_1()
                     .border_color(border)
-                    .child(selector)
+                    .when_some(selector, |toolbar, selector| toolbar.child(selector))
                     .child(
                         toolbar_button("manage", "Manage Connections…")
                             .disabled(blocked || self.storage_error.is_some())
@@ -976,44 +995,58 @@ impl Render for Workspace {
                                                 )
                                                 .child(div().flex_1())
                                                 .child(
-                                                    toolbar_button("sql-font-down", "A−")
-                                                        .tooltip("Decrease editor font size")
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.font = (this.font - 1.).max(9.);
-                                                            cx.notify();
-                                                        })),
-                                                )
-                                                .child(
-                                                    toolbar_button("sql-font-up", "A+")
-                                                        .tooltip("Increase editor font size")
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.font = (this.font + 1.).min(28.);
-                                                            cx.notify();
-                                                        })),
-                                                )
-                                                .child(
-                                                    toolbar_button("sql-wrap", "Wrap")
-                                                        .selected(self.wrap)
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.wrap = !this.wrap;
-                                                                this.editor.update(
-                                                                    cx,
-                                                                    |editor, cx| {
-                                                                        editor.set_soft_wrap(
-                                                                            this.wrap, window, cx,
-                                                                        )
-                                                                    },
-                                                                );
-                                                                cx.notify();
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    toolbar_button(
-                                                        "reset-split",
-                                                        "Reset Panel Sizes",
+                                                    toolbar_icon_button(
+                                                        "sql-font-down",
+                                                        IconName::AArrowDown,
                                                     )
+                                                    .accessibility_label(
+                                                        "Decrease editor font size",
+                                                    )
+                                                    .tooltip("Decrease editor font size")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.font = (this.font - 1.).max(9.);
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                                .child(
+                                                    toolbar_icon_button(
+                                                        "sql-font-up",
+                                                        IconName::AArrowUp,
+                                                    )
+                                                    .accessibility_label(
+                                                        "Increase editor font size",
+                                                    )
+                                                    .tooltip("Increase editor font size")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.font = (this.font + 1.).min(28.);
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                                .child(
+                                                    toolbar_icon_button(
+                                                        "sql-wrap",
+                                                        IconName::TextWrap,
+                                                    )
+                                                    .accessibility_label("Toggle word wrap")
+                                                    .tooltip("Toggle word wrap")
+                                                    .selected(self.wrap)
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.wrap = !this.wrap;
+                                                        this.editor.update(cx, |editor, cx| {
+                                                            editor.set_soft_wrap(
+                                                                this.wrap, window, cx,
+                                                            )
+                                                        });
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                                .child(
+                                                    toolbar_icon_button(
+                                                        "reset-split",
+                                                        IconName::Rows2,
+                                                    )
+                                                    .accessibility_label("Reset Panel Sizes")
+                                                    .tooltip("Reset Panel Sizes")
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.split
                                                             .update(cx, |split, _| split.clear());

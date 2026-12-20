@@ -50,8 +50,11 @@ Scan from the beginning of the buffer so a caret inside a multiline string or co
 | Inside SQL, its indentation, an attached comment or a continuation line | Run the highlighted statement. |
 | On a terminator or immediately after it at line end | Run the statement it closes. |
 | Between statements on the same line | Whitespace after the terminator belongs to the preceding statement. At the first character of the next statement, target the next one. |
-| On a separating blank line, an isolated comment or an empty buffer | Clear the highlight. Send nothing and show “Place the cursor in a SQL statement.” |
+| On a blank line directly adjacent to exactly one statement | Run the adjacent statement. |
+| On a blank line adjacent to both statements or neither, an isolated comment or an empty buffer | Clear the highlight. Send nothing and show “Place the cursor in a SQL statement.” |
 | In an unclosed quote, dollar body or block comment | Show the opening location and send nothing from the unresolved range. |
+
+With one blank line between two statements, that line is ambiguous. With two blank lines, the first targets the preceding statement and the second targets the following one. Adjacency does not cross a comment-only line.
 
 ### Example editor buffer
 
@@ -123,7 +126,9 @@ Translate PostgreSQL error positions to the original editor line and column, acc
 
 Store one ordered set of column names, PostgreSQL type identifiers and nullable cell values. Both views read this same snapshot. Switching views must never execute SQL again, especially for writes with `RETURNING`. Default to Table and remember the last chosen view for the window.
 
-**Table** uses a fixed header, resizable columns, horizontal and vertical scrolling and virtualized rows. Display SQL null as a muted `NULL` and an empty string as an empty cell. Show JSON compactly in cells. Allow copying the full selected cell with ⌘C.
+**Table** uses a fixed header, resizable columns, vertical scrolling and virtualized rows. Show a horizontal scrollbar when columns overflow the results pane; the header and cells scroll together so every column is reachable. Text panes allow horizontal scrolling when wrapping is off and lines overflow.
+
+Display SQL null as a muted `NULL` and an empty string as an empty cell. Display PostgreSQL Boolean values as `TRUE` and `FALSE`, using a subtle green and red text tint respectively. The tints distinguish the values; they do not indicate success or failure. Leave text values such as `t` and `f` and the copy/export formats unchanged. Show JSON compactly in cells. Allow copying the full selected cell with ⌘C.
 
 **JSON** displays a read-only, selectable, pretty-printed array with two-space indentation. Each row is an object, in query column order. Map SQL null to JSON null, booleans to booleans and finite numbers to JSON numbers without rounding through a floating-point conversion. Embed `json` and `jsonb` values directly, including nested objects, arrays and scalars. Keep text that resembles JSON as a string. Use PostgreSQL’s text representation for dates, UUIDs, ranges, SQL arrays, nonfinite numbers and other types.
 
@@ -224,12 +229,14 @@ Start implementation planning with a macOS feasibility check: choose a minimum s
 - [ ] Run all four statements in the example individually with the shortcut and button. Confirm the same highlighted range and exactly one dispatch each time.
 - [ ] Select one command in a multi-statement buffer, in both directions. Run it with the shortcut and button and confirm the exact selection is sent once. Confirm empty SQL, incomplete selections and multiple selected commands dispatch nothing without falling back to the caret.
 - [ ] Exercise whitespace-only lines, CRLF, Unicode, repeated semicolons, nested comments and a dollar-quoted function body containing blank lines and semicolons.
+- [ ] With Run and ⌘Enter, verify that each of two separating blank lines targets its adjacent statement. With only one separating blank line, verify the app clears the highlight, shows “Place the cursor in a SQL statement.”, and sends nothing.
 - [ ] Verify that a blank line before a write filter keeps the filter attached. An ambiguous or incomplete block must never cause a partial write.
 - [ ] Check the autocomplete examples with the caret in the middle and at the end of unfinished SQL. Verify the no-source fallback, schema-qualified and quoted names, alias scoping, and that an unresolved source never suggests unrelated columns.
-- [ ] Accept and dismiss suggestions from the keyboard, including with a partial identifier before the caret. Verify that accepting never executes SQL, ⌘Enter still runs, and strings and comments never show a popup.
+- [ ] Accept suggestions with Enter and Tab, including with a partial identifier before the caret, and dismiss them with Escape. Verify Tab keeps its normal behavior without a popup, accepting never executes SQL, ⌘Enter still runs, and strings and comments never show a popup.
 - [ ] Switch between profiles with different schemas while metadata is loading. Verify no names leak across profiles, keyword suggestions work without metadata, and **Refresh Catalog** sees committed DDL or a search-path change without disrupting an open transaction.
 - [ ] Use a temporary table to test INSERT, UPDATE, DELETE, ALTER TABLE and zero affected rows. Toggle views repeatedly after INSERT RETURNING and verify only one row was inserted.
 - [ ] Check nested JSON, JSON-looking text, duplicate aliases, empty results, SQL null and a high-precision decimal.
+- [ ] Check that Boolean cells use lightly tinted `TRUE` and `FALSE`, that text `t` and `f` are unchanged, and that copy and export retain their existing formats. With a wide result, drag the horizontal scrollbar to the last column and verify that the header and cells stay aligned.
 - [ ] Download CSV and JSON from both views. Check headers, duplicate names, quoting, Unicode, offscreen rows and zero-row files. Cancel a save and confirm nothing is written. Toggle views and download after `INSERT … RETURNING`; confirm it ran only once.
 - [ ] At 1024×768, resize the window, panes and columns to their limits and reset the split. Check PostgreSQL syntax colors, pane-local font and wrap controls in the editor and both result views, and keyboard navigation between panes.
 - [ ] Run a slow query and press ⌘Enter repeatedly. Confirm one execution and a responsive window. Verify errors replace old results and a dropped connection causes no automatic replay.

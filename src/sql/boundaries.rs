@@ -13,6 +13,7 @@ const MAX_SPLIT_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Debug)]
 pub struct Analysis {
     regions: Vec<Region>,
+    adjacent: Vec<Region>,
 }
 
 #[derive(Debug)]
@@ -29,6 +30,14 @@ impl Analysis {
         next.checked_sub(1)
             .and_then(|index| self.regions.get(index))
             .filter(|region| caret <= region.last_caret)
+            .or_else(|| {
+                let next = self
+                    .adjacent
+                    .partition_point(|region| region.start <= caret);
+                self.adjacent
+                    .get(next.checked_sub(1)?)
+                    .filter(|region| caret <= region.last_caret)
+            })
             .map_or_else(
                 || Err(NO_STATEMENT.to_string()),
                 |region| region.target.clone(),
@@ -89,7 +98,54 @@ pub fn analyze(sql: &str, standard_strings: bool) -> Analysis {
         }
         region.last_caret = end_of_line;
     }
-    Analysis { regions }
+    let adjacent = adjacent_blank_lines(sql, &regions);
+    Analysis { regions, adjacent }
+}
+
+fn adjacent_blank_lines(sql: &str, regions: &[Region]) -> Vec<Region> {
+    let mut candidates = std::collections::BTreeMap::new();
+    for (index, region) in regions.iter().enumerate() {
+        let line = sql[..region.start].rfind(['\r', '\n']);
+        let before = line
+            .map(|end| {
+                let end = if sql[..=end].ends_with("\r\n") {
+                    end - 1
+                } else {
+                    end
+                };
+                let start = sql[..end].rfind(['\r', '\n']).map_or(0, |i| i + 1);
+                (start, end)
+            })
+            .filter(|(start, _)| index == 0 || regions[index - 1].last_caret < *start);
+        let after = sql[region.last_caret..]
+            .chars()
+            .next()
+            .map(|ch| {
+                let separator = if ch == '\r' && sql[region.last_caret..].starts_with("\r\n") {
+                    2
+                } else {
+                    1
+                };
+                let start = region.last_caret + separator;
+                (start, line_end(sql, start))
+            })
+            .filter(|(_, end)| regions.get(index + 1).is_none_or(|next| *end < next.start));
+        for (start, end) in before.into_iter().chain(after) {
+            if sql[start..end].bytes().all(|b| matches!(b, b' ' | b'\t')) {
+                candidates
+                    .entry(start)
+                    .and_modify(|candidate| *candidate = None)
+                    .or_insert_with(|| {
+                        Some(Region {
+                            start,
+                            last_caret: end,
+                            target: region.target.clone(),
+                        })
+                    });
+            }
+        }
+    }
+    candidates.into_values().flatten().collect()
 }
 
 /// Validate exactly the selection. Reversed selections refer to the same byte slice.
@@ -646,10 +702,11 @@ mod tests {
         let second = span(sql, "SELECT 2;");
         assert_eq!(analysis.target(first.start), Ok(first.clone()));
         assert_eq!(analysis.target(first.end - 1), Ok(first.clone()));
-        assert_eq!(analysis.target(second.start - 1), Ok(first));
+        assert_eq!(analysis.target(second.start - 1), Ok(first.clone()));
         assert_eq!(analysis.target(second.start), Ok(second.clone()));
         assert_eq!(analysis.target(second.end), Ok(second));
-        for marker in ["-- orphan\r", " \t\r", "-- orphan after"] {
+        assert_eq!(analysis.target(span(sql, " \t\r").start), Ok(first));
+        for marker in ["-- orphan\r", "-- orphan after"] {
             assert_eq!(
                 analysis.target(span(sql, marker).start),
                 Err(NO_STATEMENT.to_string())
@@ -657,6 +714,19 @@ mod tests {
         }
         let sql = "SELECT 1;; -- attached";
         assert_eq!(analyze(sql, true).target(sql.len()), Ok(0..sql.len()));
+    }
+
+    #[test]
+    fn blank_lines_target_only_one_adjacent_statement() {
+        let sql = "SELECT 1;\r\n \r\n\r\n\t\r\nSELECT 2;\r\n";
+        let analysis = analyze(sql, true);
+        assert_eq!(analysis.target(11), Ok(span(sql, "SELECT 1;")));
+        assert_eq!(analysis.target(14), Err(NO_STATEMENT.to_string()));
+        assert_eq!(analysis.target(16), Ok(span(sql, "SELECT 2;")));
+        assert_eq!(analysis.target(sql.len()), Ok(span(sql, "SELECT 2;")));
+
+        let sql = "SELECT 1;\n\nSELECT 2;";
+        assert_eq!(analyze(sql, true).target(10), Err(NO_STATEMENT.to_string()));
     }
 
     #[test]

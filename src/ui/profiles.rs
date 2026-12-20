@@ -1,12 +1,12 @@
 use crate::db;
 use crate::profiles::{MAX_TIMEOUT_MINUTES, Profile, Store};
-use gpui::{App, Entity, Role, SharedString, Subscription, Window, div, prelude::*, px};
+use gpui::{App, Entity, SharedString, Subscription, Window, div, prelude::*, px};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, WindowExt as _,
     button::{Button, ButtonVariant, ButtonVariants as _},
     dialog::{DialogEntrance, DialogId},
     h_flex,
-    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    input::{Input, InputEvent, InputState},
     v_flex,
 };
 use std::{cell::Cell, rc::Rc};
@@ -74,7 +74,7 @@ struct Manager {
     locked_id: Option<String>,
     selected_id: Option<String>,
     fields: [Entity<InputState>; LABELS.len()],
-    password: Entity<TextareaState>,
+    password: Entity<InputState>,
     timeout: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
     revision: u64,
@@ -100,13 +100,10 @@ impl Manager {
         let profile = selected.cloned().unwrap_or_default();
         let fields = values(&profile)
             .map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value)));
-        // Single-line inputs strip tabs and line breaks, which can be part of a password.
         let password = cx.new(|cx| {
-            let mut password = TextareaState::new(window, cx)
-                .rows(1)
-                .default_value(profile.password.unwrap_or_default());
-            password.toggle_masked(window, cx);
-            password
+            InputState::new(window, cx)
+                .masked(true)
+                .default_value(profile.password.unwrap_or_default())
         });
         let timeout = cx.new(|cx| {
             InputState::new(window, cx).default_value(store.query_timeout_minutes.to_string())
@@ -378,17 +375,17 @@ impl Render for Manager {
         let locked = self.locked();
         let disabled = locked || self.writing;
         let muted = cx.theme().muted_foreground;
-        let (message, is_error) = match &self.feedback {
-            Some(Feedback::Testing) => ("Testing…".to_string(), false),
-            Some(Feedback::Connected(message)) => (message.clone(), false),
-            Some(Feedback::Error(message)) => (message.clone(), true),
-            None if self.writing => ("Saving changes…".to_string(), false),
+        let (message, feedback_color) = match &self.feedback {
+            Some(Feedback::Testing) => ("Testing…".to_string(), muted),
+            Some(Feedback::Connected(message)) => (message.clone(), cx.theme().success),
+            Some(Feedback::Error(message)) => (message.clone(), cx.theme().danger),
+            None if self.writing => ("Saving changes…".to_string(), muted),
             None if locked => (
                 "End the active transaction before editing or deleting this connection."
                     .to_string(),
-                false,
+                muted,
             ),
-            None => (String::new(), false),
+            None => (String::new(), muted),
         };
         let profiles = self.store.connections.iter().map(|profile| {
             let id = profile.id.clone();
@@ -460,10 +457,9 @@ impl Render for Manager {
                             }))
                             .child(
                                 field_row("Password (optional)").child(
-                                    Textarea::new(&self.password)
+                                    Input::new(&self.password)
                                         .aria_label("Password (optional)")
-                                        .role(Role::PasswordInput)
-                                        .h(px(32.))
+                                        .mask_toggle()
                                         .disabled(disabled)
                                         .flex_1()
                                         .min_w_0(),
@@ -498,7 +494,7 @@ impl Render for Manager {
                     .min_h(px(20.))
                     .max_h(px(72.))
                     .overflow_y_scroll()
-                    .text_color(if is_error { cx.theme().danger } else { muted })
+                    .text_color(feedback_color)
                     .child(message),
             )
             .child(
