@@ -174,7 +174,7 @@ fn execute(
         }
         if standard_strings != run.standard_strings {
             return Err(DbError::local(
-                "The server’s string syntax differs from the editor’s previous setting. Review the updated highlight and run again.",
+                "The server’s string syntax differs from the editor’s previous setting. Review the statement and run again.",
             ));
         }
         let sql = run
