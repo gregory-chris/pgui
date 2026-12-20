@@ -1,15 +1,16 @@
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::io::{self, Write};
 use std::path::Path;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Column {
     pub name: String,
     pub oid: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Snapshot {
     pub columns: Vec<Column>,
     pub rows: Vec<Vec<Option<String>>>,
@@ -74,7 +75,7 @@ impl Snapshot {
         Ok(())
     }
 
-    fn check_shape(&self) -> Result<(), String> {
+    pub(crate) fn check_shape(&self) -> Result<(), String> {
         if self.too_large {
             return Err("The result exceeded the display and download limit.".into());
         }

@@ -23,7 +23,9 @@ Focus the editor on launch. With no saved profiles, show **Add connection…** i
 
 Use native macOS conventions for focus, menus, save dialogs and shortcuts. Support standard editing and navigation keys, keyboard access to toolbar and modal controls, and a shortcut to move between the editor and results without losing the selection. Typing, scrolling and keyboard navigation must stay responsive during queries, catalog refreshes and result rendering or export.
 
-Keep the editor intact when changing connections. Clear the old result and close the previous session. Keep SQL and results in memory for the current window only.
+Keep the editor intact when changing connections. Clear the old result and close the previous database session.
+
+On normal close or quit, save the editor text and selection, latest displayed result or error, window geometry, pane and column sizes, Table/JSON choice, open cell inspector, and pane font and wrap settings. Store the workspace in a private local file separate from the connection profiles. Restore it on launch without executing the saved SQL or resuming a database session or transaction.
 
 ## 2. Running selected SQL or the statement under the caret
 

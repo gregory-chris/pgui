@@ -187,44 +187,81 @@ impl Store {
         let filename = file_name(path)?;
         // Check the existing format before replacing a file the app cannot read.
         read_store(&directory, filename, path)?;
-        let temporary = format!(".connections-{}.tmp", uuid::Uuid::new_v4());
-        let temp = openat(
+        write_private_json(
             &directory,
-            temporary.as_str(),
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::from_bits_truncate(FILE_MODE as _),
+            filename,
+            path,
+            &StoredProfiles {
+                version: VERSION,
+                last_selected_id: self.last_selected_id.as_deref(),
+                connections: &self.connections,
+                query_timeout_minutes: self.query_timeout_minutes,
+            },
         )
-        .map(File::from)
-        .map_err(|error| io_error("create a temporary file for", path, &error.into()))?;
-        let result = (|| {
-            temp.set_permissions(Permissions::from_mode(FILE_MODE))
-                .map_err(|error| io_error("set private permissions for", path, &error))?;
-            {
-                let mut writer = io::BufWriter::new(&temp);
-                serde_json::to_writer_pretty(
-                    &mut writer,
-                    &StoredProfiles {
-                        version: VERSION,
-                        last_selected_id: self.last_selected_id.as_deref(),
-                        connections: &self.connections,
-                        query_timeout_minutes: self.query_timeout_minutes,
-                    },
-                )
-                .map_err(|error| json_error(path, &error))?;
-                writer
-                    .flush()
-                    .map_err(|error| io_error("finish writing", path, &error))?;
-            }
-            temp.sync_all()
-                .map_err(|error| io_error("finish writing", path, &error))?;
-            renameat(&directory, temporary.as_str(), &directory, filename)
-                .map_err(|error| io_error("replace", path, &error.into()))
-        })();
-        if result.is_err() {
-            let _ = unlinkat(&directory, temporary.as_str(), AtFlags::empty());
-        }
-        result
     }
+}
+
+fn write_private_json(
+    directory: &File,
+    filename: &OsStr,
+    path: &Path,
+    value: &impl Serialize,
+) -> Result<(), String> {
+    let temporary = format!(".pgui-{}.tmp", uuid::Uuid::new_v4());
+    let temp = openat(
+        directory,
+        temporary.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::from_bits_truncate(FILE_MODE as _),
+    )
+    .map(File::from)
+    .map_err(|error| io_error("create a temporary file for", path, &error.into()))?;
+    let result = (|| {
+        temp.set_permissions(Permissions::from_mode(FILE_MODE))
+            .map_err(|error| io_error("set private permissions for", path, &error))?;
+        {
+            let mut writer = io::BufWriter::new(&temp);
+            serde_json::to_writer_pretty(&mut writer, value)
+                .map_err(|error| json_error(path, &error))?;
+            writer
+                .flush()
+                .map_err(|error| io_error("finish writing", path, &error))?;
+        }
+        temp.sync_all()
+            .map_err(|error| io_error("finish writing", path, &error))?;
+        renameat(directory, temporary.as_str(), directory, filename)
+            .map_err(|error| io_error("replace", path, &error.into()))
+    })();
+    if result.is_err() {
+        let _ = unlinkat(directory, temporary.as_str(), AtFlags::empty());
+    }
+    result
+}
+
+pub(crate) fn load_workspace<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> Result<Option<T>, String> {
+    let Some(directory) = private_directory(storage_directory(path)?, false)? else {
+        return Ok(None);
+    };
+    read_private_file(&directory, file_name(path)?, path)?
+        .map(|file| {
+            serde_json::from_reader(io::BufReader::new(file))
+                .map_err(|error| json_error(path, &error))
+        })
+        .transpose()
+}
+
+pub(crate) fn save_workspace(path: &Path, value: &impl Serialize) -> Result<(), String> {
+    let directory = private_directory(storage_directory(path)?, true)?
+        .ok_or("Workspace storage directory is unavailable.")?;
+    let filename = file_name(path)?;
+    read_private_file(&directory, filename, path)?;
+    write_private_json(&directory, filename, path, value)
+}
+
+pub(crate) fn workspace_path() -> Result<PathBuf, String> {
+    Ok(store_path()?.with_file_name("workspace.json"))
 }
 
 fn store_path() -> Result<PathBuf, String> {
@@ -276,7 +313,11 @@ fn private_directory(path: &Path, create: bool) -> Result<Option<File>, String> 
     Ok(Some(file))
 }
 
-fn read_store(directory: &File, filename: &OsStr, path: &Path) -> Result<Option<Store>, String> {
+fn read_private_file(
+    directory: &File,
+    filename: &OsStr,
+    path: &Path,
+) -> Result<Option<File>, String> {
     let file = match openat(
         directory,
         filename,
@@ -295,7 +336,7 @@ fn read_store(directory: &File, filename: &OsStr, path: &Path) -> Result<Option<
         || metadata.uid() != rustix::process::geteuid().as_raw()
     {
         return Err(format!(
-            "Connection storage must be a regular file owned by the current user without hard links: {}.",
+            "Storage must be a regular file owned by the current user without hard links: {}.",
             path.display()
         ));
     }
@@ -303,6 +344,13 @@ fn read_store(directory: &File, filename: &OsStr, path: &Path) -> Result<Option<
         file.set_permissions(Permissions::from_mode(FILE_MODE))
             .map_err(|error| io_error("set private permissions for", path, &error))?;
     }
+    Ok(Some(file))
+}
+
+fn read_store(directory: &File, filename: &OsStr, path: &Path) -> Result<Option<Store>, String> {
+    let Some(file) = read_private_file(directory, filename, path)? else {
+        return Ok(None);
+    };
     let bytes = io::read_to_string(file).map_err(|error| io_error("read", path, &error))?;
     let Version { version } =
         serde_json::from_str(&bytes).map_err(|error| json_error(path, &error))?;
@@ -358,11 +406,11 @@ fn json_error(path: &Path, error: &serde_json::Error) -> String {
     let problem = match error.classify() {
         serde_json::error::Category::Io => "could not read or write JSON",
         serde_json::error::Category::Syntax => "invalid JSON syntax",
-        serde_json::error::Category::Data => "invalid connection file fields",
+        serde_json::error::Category::Data => "invalid file fields",
         serde_json::error::Category::Eof => "incomplete JSON",
     };
     format!(
-        "Connection file {}: {problem} (line {}, column {}).",
+        "File {}: {problem} (line {}, column {}).",
         path.display(),
         error.line(),
         error.column()

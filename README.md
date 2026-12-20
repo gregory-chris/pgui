@@ -35,7 +35,8 @@ Homebrew bottles can target a newer macOS than the app. If the check rejects lib
 ## Connections and SQL
 
 - **TLS:** v1 leaves TLS at libpq’s default `sslmode=prefer`. For TCP it normally tries TLS first, but can fall back to plaintext and does not verify the server’s identity by default. A deployment that requires authenticated TLS must configure libpq accordingly, for example with `PGSSLMODE=verify-full` and a trusted root certificate in the app’s environment. Unix socket connections do not use TLS.
-- **Saved passwords:** v1 stores supplied passwords in plaintext in `~/.pgui/connections.json`, with a `0700` directory and a `0600` file. macOS Keychain is not used. SQL and results are kept in memory per window.
+- **Saved passwords:** v1 stores supplied passwords in plaintext in `~/.pgui/connections.json`, with a `0700` directory and a `0600` file. macOS Keychain is not used.
+- **Workspace restore:** Closing normally saves the editor, last displayed result and layout in plaintext in `~/.pgui/workspace.json` (`0600`). Reopening restores them without rerunning SQL or resuming a transaction.
 - **Server versions:** PostgreSQL 14–18 are intended to work. PostgreSQL 14 is past upstream support; the maintained-server target is 15–18. SQL analysis uses the PostgreSQL 18 parser via `pg_query`, and autocomplete uses clause-specific keyword lists. A successful parse does not guarantee that an older server supports the syntax; the server still validates commands.
 - **Scope:** streaming `COPY FROM STDIN` and `COPY TO STDOUT` and `psql` backslash commands are excluded. Results are buffered in memory; use SQL limits for large queries.
 - **Table cells:** Wrap shows a multiline preview without resizing columns. Select a cell and press ⌘C to copy its full value.

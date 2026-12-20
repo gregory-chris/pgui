@@ -6,6 +6,7 @@ mod profiles;
 mod results;
 mod sql;
 mod ui;
+mod workspace;
 
 use gpui::{App, AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
@@ -23,17 +24,33 @@ fn main() {
             })
             .detach();
             cx.spawn(async move |cx| {
-                let loaded = smol::unblock(profiles::Store::load).await;
+                let (loaded, saved) =
+                    smol::unblock(|| (profiles::Store::load(), workspace::WorkspaceState::load()))
+                        .await;
                 let window = cx.update(|cx| {
-                    let bounds = Bounds::centered(None, size(px(940.), px(620.)), cx);
+                    let bounds = saved.as_ref().ok().and_then(Option::as_ref).map_or_else(
+                        || {
+                            WindowBounds::Windowed(Bounds::centered(
+                                None,
+                                size(px(940.), px(620.)),
+                                cx,
+                            ))
+                        },
+                        |saved| saved.window.restore(cx),
+                    );
                     cx.open_window(
                         WindowOptions {
-                            window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            window_bounds: Some(bounds),
                             window_min_size: Some(size(px(720.), px(480.))),
                             ..Default::default()
                         },
                         |window, cx| {
-                            let view = cx.new(|cx| ui::Workspace::new(loaded, window, cx));
+                            if let Ok(Some(state)) = &saved
+                                && let Some(native) = &state.window.native
+                            {
+                                window.restore_native_window_state(native);
+                            }
+                            let view = cx.new(|cx| ui::Workspace::new(loaded, saved, window, cx));
                             cx.new(|cx| Root::new(view, window, cx))
                         },
                     )

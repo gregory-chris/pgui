@@ -7,6 +7,7 @@ use crate::{
     db::{RunControl, Transaction},
     profiles::{Profile, Store},
     sql::{self, Analysis, completion::Catalog},
+    workspace::{WindowState, WorkspaceState},
 };
 use completion::Provider;
 use gpui::{
@@ -96,6 +97,7 @@ pub struct Workspace {
     editor: Entity<EditorState>,
     output: Entity<ResultsPane>,
     split: Entity<ResizableState>,
+    editor_share: Option<f32>,
     range_overlay: RangeDecorationCollection,
     error_overlay: RangeDecorationCollection,
     font: f32,
@@ -107,6 +109,7 @@ pub struct Workspace {
     running: bool,
     run_control: Option<Arc<RunControl>>,
     confirming_close: bool,
+    saving_workspace: bool,
     close_after_run: bool,
     worker: Option<Worker>,
     transaction: Transaction,
@@ -126,8 +129,18 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn new(loaded: Result<Store, String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        loaded: Result<Store, String>,
+        saved: Result<Option<WorkspaceState>, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         window.set_window_title("PGUI — PostgreSQL");
+        let (saved, workspace_error) = match saved {
+            Ok(saved) => (saved, None),
+            Err(error) => (None, Some(error)),
+        };
+        let wrap = saved.as_ref().is_some_and(|state| state.editor_wrap);
         let provider = Provider::default();
         let catalog = Arc::new(Catalog::default());
         provider.set(true, catalog.clone());
@@ -135,7 +148,7 @@ impl Workspace {
             let mut editor = EditorState::new(window, cx)
                 .language("sql")
                 .line_number(true)
-                .soft_wrap(false);
+                .soft_wrap(wrap);
             editor.lsp_mut().completion_provider = Some(Rc::new(provider.clone()));
             editor
         });
@@ -175,26 +188,29 @@ impl Workspace {
                 let _ = handle.update(cx, |_, window, cx| {
                     if let Some(view) = for_menu.upgrade() {
                         view.update(cx, |this, cx| {
-                            if this.request_close(window, cx) {
-                                window.remove_window();
-                            }
+                            this.request_close(window, cx);
                         });
                     }
                 });
             });
         });
         window.on_window_should_close(cx, move |window, cx| {
-            weak.upgrade()
-                .is_none_or(|view| view.update(cx, |this, cx| this.request_close(window, cx)))
+            if let Some(view) = weak.upgrade() {
+                view.update(cx, |this, cx| this.request_close(window, cx));
+                false
+            } else {
+                true
+            }
         });
         let mut this = Self {
             editor,
             output,
             split,
+            editor_share: None,
             range_overlay,
             error_overlay,
             font: 14.,
-            wrap: false,
+            wrap,
             store,
             storage_error,
             saving: false,
@@ -202,6 +218,7 @@ impl Workspace {
             running: false,
             run_control: None,
             confirming_close: false,
+            saving_workspace: false,
             close_after_run: false,
             worker: None,
             transaction: Transaction::Disconnected,
@@ -219,8 +236,24 @@ impl Workspace {
             decorated: None,
             _subscriptions: subscriptions,
         };
+        if let Some(state) = saved {
+            this.editor.update(cx, |editor, cx| {
+                editor.set_value(state.sql, window, cx);
+                editor.set_selections(state.selections, cx);
+            });
+            this.editor_share = state.editor_share;
+            this.font = state.editor_font.clamp(9., 28.);
+            let matching_profile =
+                this.storage_error.is_none() && state.profile_id == this.store.last_selected_id;
+            this.output.update(cx, |output, cx| {
+                output.restore(state.results, matching_profile, window, cx);
+            });
+            this.reanalyze(window, cx);
+        }
         if let Some(error) = this.storage_error.clone() {
             this.feedback("Could not load connections", Some(error), None, window, cx);
+        } else if let Some(error) = workspace_error {
+            this.feedback("Could not restore workspace", Some(error), None, window, cx);
         }
         this.load_initial_catalog(window, cx);
         this
@@ -308,7 +341,12 @@ impl Workspace {
     }
 
     fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running || self.saving || self.confirming_close || window.has_active_dialog(cx) {
+        if self.running
+            || self.saving
+            || self.confirming_close
+            || self.saving_workspace
+            || window.has_active_dialog(cx)
+        {
             return;
         }
         let Some(profile) = self.profile().cloned() else {
@@ -639,6 +677,7 @@ impl Workspace {
         if self.running
             || self.saving
             || self.confirming_close
+            || self.saving_workspace
             || window.has_active_dialog(cx)
             || self.in_transaction()
             || self.store.last_selected_id.as_ref() == Some(&id)
@@ -697,6 +736,7 @@ impl Workspace {
         if self.running
             || self.saving
             || self.confirming_close
+            || self.saving_workspace
             || self.storage_error.is_some()
             || window.has_active_dialog(cx)
         {
@@ -722,9 +762,9 @@ impl Workspace {
         );
     }
 
-    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.confirming_close || self.close_after_run {
-            return false;
+    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirming_close || self.close_after_run || self.saving_workspace {
+            return;
         }
         if let Some(message) = self.pending_write(cx) {
             self.confirming_close = true;
@@ -744,10 +784,11 @@ impl Workspace {
             })
             .detach();
             cx.notify();
-            return false;
+            return;
         }
         if !self.running && !self.in_transaction() {
-            return true;
+            self.save_workspace_and_close(window, cx);
+            return;
         }
         let running = self.running;
         self.confirming_close = true;
@@ -786,19 +827,80 @@ impl Workspace {
             });
         })
         .detach();
-        false
     }
 
     fn finish_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.close_after_run {
+            self.close_after_run = false;
             if self.pending_write(cx).is_some() {
-                self.close_after_run = false;
                 self.request_close(window, cx);
             } else {
-                self.reset_session(cx);
-                window.remove_window();
+                self.save_workspace_and_close(window, cx);
             }
         }
+    }
+
+    fn save_workspace_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.saving_workspace = true;
+        let editor = self.editor.read(cx);
+        let rope = editor.text().clone();
+        let mut results = self.output.read(cx).session_state(cx);
+        if self.running {
+            results.summary = "Connection closed · Query outcome unknown".into();
+        }
+        let mut state = WorkspaceState {
+            sql: String::new(),
+            selections: editor.selections(),
+            editor_font: self.font,
+            editor_wrap: self.wrap,
+            editor_share: panel_share(self.split.read(cx), 0).or(self.editor_share),
+            window: WindowState::capture(window),
+            profile_id: self.store.last_selected_id.clone(),
+            results,
+        };
+        self.editor
+            .update(cx, |editor, cx| editor.set_disabled(true, cx));
+        cx.notify();
+        cx.spawn_in(window, async move |view, cx| {
+            let result = smol::unblock(move || {
+                state.sql = rope.to_string();
+                state.save()
+            })
+            .await;
+            let prompt = view.update_in(cx, |this, window, cx| {
+                this.saving_workspace = false;
+                match result {
+                    Ok(()) => {
+                        window.remove_window();
+                        None
+                    }
+                    Err(error) => {
+                        this.editor
+                            .update(cx, |editor, cx| editor.set_disabled(false, cx));
+                        this.confirming_close = true;
+                        cx.notify();
+                        Some(window.prompt(
+                            PromptLevel::Warning,
+                            "Could not save workspace",
+                            Some(&error),
+                            &["Keep window open", "Close without saving"],
+                            cx,
+                        ))
+                    }
+                }
+            });
+            if let Ok(Some(prompt)) = prompt {
+                let answer = prompt.await;
+                let _ = view.update_in(cx, |this, window, cx| {
+                    this.confirming_close = false;
+                    if answer == Ok(1) {
+                        window.remove_window();
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn pending_write(&self, cx: &App) -> Option<&'static str> {
@@ -808,6 +910,12 @@ impl Workspace {
             self.output.read(cx).is_saving(),
         )
     }
+}
+
+fn panel_share(split: &ResizableState, index: usize) -> Option<f32> {
+    let sizes = split.sizes();
+    let share = sizes.get(index)?.as_f32() / sizes.iter().map(|size| size.as_f32()).sum::<f32>();
+    (share.is_finite() && share > 0. && share < 1.).then_some(share)
 }
 
 fn pending_write_message(selecting: bool, editing: bool, exporting: bool) -> Option<&'static str> {
@@ -836,7 +944,7 @@ fn toolbar_icon_button(id: &'static str, icon: IconName) -> Button {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
-        let blocked = self.running || self.saving || self.confirming_close;
+        let blocked = self.running || self.saving || self.confirming_close || self.saving_workspace;
         let toolbar_bg = cx.theme().background;
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
@@ -897,7 +1005,8 @@ impl Render for Workspace {
                 .map_or_else(String::new, |error| format!("Catalog: {error}")),
         };
         let available = (window.viewport_size().height - px(46.)).max(px(350.));
-        let editor_height = (available * 0.4).clamp(px(145.), available - px(175.));
+        let editor_height =
+            (available * self.editor_share.unwrap_or(0.4)).clamp(px(145.), available - px(175.));
         div()
             .id("workspace")
             .key_context("PgWorkspace")
@@ -1079,6 +1188,7 @@ impl Render for Workspace {
                                                     .accessibility_label("Reset Panel Sizes")
                                                     .tooltip("Reset Panel Sizes")
                                                     .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.editor_share = None;
                                                         this.split
                                                             .update(cx, |split, _| split.clear());
                                                         this.output.update(cx, |output, cx| {

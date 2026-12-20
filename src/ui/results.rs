@@ -18,6 +18,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 
 use crate::results::{Format, Snapshot, pretty_cell_json};
+use crate::workspace::ResultsState;
 
 actions!(
     results,
@@ -65,7 +66,7 @@ impl LineDecorationProvider for JsonStripes {
     fn line_decorations(&self, rows: std::ops::Range<usize>, cx: &App) -> Vec<LineDecoration> {
         let mut record = self.records.partition_point(|&start| start < rows.start);
         let theme = cx.theme();
-        let tint = theme.background.blend(theme.foreground.opacity(0.055));
+        let tint = theme.background.blend(theme.foreground.opacity(0.035));
         (rows.start..rows.end.min(self.end))
             .filter_map(|row| {
                 if self.records.get(record) == Some(&row) {
@@ -106,6 +107,7 @@ pub struct ResultsPane {
     table: Option<Entity<TableState<ResultGrid>>>,
     inspector: Option<CellInspector>,
     inspector_split: Entity<ResizableState>,
+    inspector_share: Option<f32>,
     _table_subscription: Option<Subscription>,
     view: View,
     json: JsonView,
@@ -137,6 +139,7 @@ impl ResultsPane {
             table: None,
             inspector: None,
             inspector_split: cx.new(|_| ResizableState::default()),
+            inspector_share: None,
             _table_subscription: None,
             view: View::Table,
             json: JsonView::Unloaded,
@@ -153,6 +156,18 @@ impl ResultsPane {
         summary: String,
         error: Option<String>,
         snapshot: Option<Arc<Snapshot>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace_result(summary, error, snapshot, Vec::new(), window, cx);
+    }
+
+    fn replace_result(
+        &mut self,
+        summary: String,
+        error: Option<String>,
+        snapshot: Option<Arc<Snapshot>>,
+        widths: Vec<Option<f32>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -178,7 +193,8 @@ impl ResultsPane {
             .as_ref()
             .filter(|snapshot| !snapshot.columns.is_empty())
             .map(|snapshot| {
-                let grid = ResultGrid::new(snapshot.clone(), self.font, self.wrap);
+                let mut grid = ResultGrid::new(snapshot.clone(), self.font, self.wrap);
+                grid.widths = widths;
                 cx.new(|cx| {
                     TableState::new(grid, window, cx)
                         .row_selectable(false)
@@ -218,6 +234,78 @@ impl ResultsPane {
         cx.notify();
     }
 
+    pub fn session_state(&self, cx: &App) -> ResultsState {
+        let (selection, column_widths) = self.table.as_ref().map_or_else(
+            || (None, Vec::new()),
+            |table| {
+                let table = table.read(cx);
+                let grid = table.delegate();
+                (
+                    grid.anchor.zip(grid.active).map(|(a, b)| [a, b]),
+                    (0..grid.snapshot.columns.len())
+                        .map(|col| table.col_width(col).map(Pixels::as_f32))
+                        .collect(),
+                )
+            },
+        );
+        ResultsState {
+            summary: self.summary.to_string(),
+            error: self
+                .error
+                .as_ref()
+                .map(|error| error.read(cx).text().to_string()),
+            snapshot: self.snapshot.clone(),
+            json: self.view == View::Json,
+            font: self.font,
+            wrap: self.wrap,
+            inspector_share: super::panel_share(self.inspector_split.read(cx), 1)
+                .or(self.inspector_share),
+            inspected_cell: self.inspector.as_ref().map(|cell| (cell.row, cell.col)),
+            selection,
+            column_widths,
+        }
+    }
+
+    pub fn restore(
+        &mut self,
+        state: ResultsState,
+        matching_profile: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.view = if state.json { View::Json } else { View::Table };
+        self.font = state.font.clamp(MIN_FONT, MAX_FONT);
+        self.wrap = state.wrap;
+        self.inspector_share = state.inspector_share;
+        if !matching_profile {
+            return;
+        }
+        self.replace_result(
+            state.summary,
+            state.error,
+            state.snapshot,
+            state.column_widths,
+            window,
+            cx,
+        );
+        if let (Some(table), Some([anchor, active])) = (&self.table, state.selection) {
+            table.update(cx, |table, cx| {
+                let grid = table.delegate_mut();
+                let valid = |(row, col)| {
+                    row < grid.snapshot.rows.len() && col < grid.snapshot.columns.len()
+                };
+                if valid(anchor) && valid(active) {
+                    grid.anchor = Some(anchor);
+                    grid.active = Some(active);
+                    cx.notify();
+                }
+            });
+        }
+        if let Some((row, col)) = state.inspected_cell {
+            self.open_inspector(row, col, false, window, cx);
+        }
+    }
+
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = if let Some(error) = &self.error {
             error.focus_handle(cx)
@@ -242,6 +330,7 @@ impl ResultsPane {
     }
 
     pub fn reset_panel_sizes(&mut self, cx: &mut Context<Self>) {
+        self.inspector_share = None;
         self.inspector_split.update(cx, |split, _| split.clear());
         cx.notify();
     }
@@ -822,6 +911,7 @@ impl Render for ResultsPane {
                                 .child(
                                     DataTable::new(table)
                                         .accessibility_label("Query results")
+                                        .stripe(true)
                                         .scrollbar_mode(ScrollbarMode::Always)
                                         .with_size(Size::Size(px(self.font * 1.3 * lines + 8.)))
                                         .header_row_height(px(self.font * 1.3 + 10.)),
@@ -888,7 +978,10 @@ impl Render for ResultsPane {
 
         let content = if let Some(inspector) = inspector_panel {
             let width = window.viewport_size().width;
-            let inspector_width = (width * 0.25).max(px(MIN_INSPECTOR_WIDTH));
+            let inspector_width = (width * self.inspector_share.unwrap_or(0.25)).clamp(
+                px(MIN_INSPECTOR_WIDTH),
+                (width - px(MIN_GRID_WIDTH)).max(px(MIN_INSPECTOR_WIDTH)),
+            );
             h_resizable("results-split")
                 .with_state(&self.inspector_split)
                 .child(
@@ -926,6 +1019,7 @@ struct ResultGrid {
     anchor: Option<(usize, usize)>,
     active: Option<(usize, usize)>,
     dragging: bool,
+    widths: Vec<Option<f32>>,
 }
 
 impl ResultGrid {
@@ -937,6 +1031,7 @@ impl ResultGrid {
             anchor: None,
             active: None,
             dragging: false,
+            widths: Vec::new(),
         }
     }
 
@@ -1069,7 +1164,10 @@ impl TableDelegate for ResultGrid {
 
     fn column(&self, col: usize, _: &App) -> Column {
         Column::new(col.to_string(), self.snapshot.columns[col].name.clone())
-            .width(self.initial_width(col))
+            .width(self.widths.get(col).copied().flatten().map_or_else(
+                || self.initial_width(col),
+                |width| px(width.clamp(56., 600.)),
+            ))
             .min_width(px(56.))
             .max_width(px(600.))
             .resizable(true)
