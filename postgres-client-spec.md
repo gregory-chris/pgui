@@ -134,6 +134,8 @@ Display SQL null as a muted `NULL` and an empty string as an empty cell. Display
 
 **JSON** displays a read-only, selectable, pretty-printed array with two-space indentation. Each row is an object, in query column order. Map SQL null to JSON null, booleans to booleans and finite numbers to JSON numbers without rounding through a floating-point conversion. Embed `json` and `jsonb` values directly, including nested objects, arrays and scalars. Keep text that resembles JSON as a string. Use PostgreSQL’s text representation for dates, UUIDs, ranges, SQL arrays, nonfinite numbers and other types.
 
+Alternate the background by top-level JSON record: odd records use the normal background and even records use a subtle, theme-aware stripe. Each stripe spans the entire record, including nested and wrapped lines. Stripes do not change copied or downloaded JSON.
+
 For duplicate column names, preserve the first name and append `_2`, `_3` and so on to later occurrences, skipping names already present anywhere in the original columns or assigned earlier. Preserve original headers in Table.
 
 ```sql

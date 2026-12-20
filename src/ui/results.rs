@@ -8,7 +8,7 @@ use gpui::{
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
-    input::{Editor, EditorState},
+    input::{Editor, EditorState, LineDecoration, LineDecorationProvider},
     menu::{DropdownMenu as _, PopupMenuItem},
     table::{Column, DataTable, TableDelegate, TableState},
 };
@@ -21,6 +21,45 @@ actions!(results, [CopyResultCell]);
 const TABLE_CONTEXT: &str = "QueryResultTable";
 const MIN_FONT: f32 = 10.;
 const MAX_FONT: f32 = 24.;
+
+struct JsonStripes {
+    records: Vec<usize>,
+    end: usize,
+}
+
+impl JsonStripes {
+    fn new(json: &str) -> Self {
+        let mut stripes = Self {
+            records: Vec::new(),
+            end: 0,
+        };
+        for (row, line) in json.lines().enumerate() {
+            // The pretty printer starts only top-level records at two spaces.
+            if line.starts_with("  {") {
+                stripes.records.push(row);
+            }
+            stripes.end = row;
+        }
+        stripes
+    }
+}
+
+impl LineDecorationProvider for JsonStripes {
+    fn line_decorations(&self, rows: std::ops::Range<usize>, cx: &App) -> Vec<LineDecoration> {
+        let mut record = self.records.partition_point(|&start| start < rows.start);
+        let theme = cx.theme();
+        let tint = theme.background.blend(theme.foreground.opacity(0.055));
+        (rows.start..rows.end.min(self.end))
+            .filter_map(|row| {
+                if self.records.get(record) == Some(&row) {
+                    record += 1;
+                }
+                (record > 0 && record % 2 == 0)
+                    .then(|| LineDecoration::new(row).with_background(tint))
+            })
+            .collect()
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -169,14 +208,26 @@ impl ResultsPane {
         self.json = JsonView::Loading;
         let generation = self.generation;
         cx.spawn_in(window, async move |pane, cx| {
-            let result = smol::unblock(move || snapshot.json()).await;
+            let result = smol::unblock(move || {
+                let json = snapshot.json()?;
+                let stripes = JsonStripes::new(&json);
+                Ok::<_, String>((json, stripes))
+            })
+            .await;
             let _ = pane.update_in(cx, |pane, window, cx| {
                 if pane.generation != generation {
                     return;
                 }
                 let move_focus = pane.focus.is_focused(window) && pane.view == View::Json;
                 pane.json = match result {
-                    Ok(json) => JsonView::Ready(Self::text_state(json, pane.wrap, window, cx)),
+                    Ok((json, stripes)) => {
+                        let text = Self::text_state(json, pane.wrap, window, cx);
+                        text.update(cx, |editor, cx| {
+                            editor
+                                .create_line_decorations_collection(std::rc::Rc::new(stripes), cx);
+                        });
+                        JsonView::Ready(text)
+                    }
                     Err(error) => JsonView::Failed(Self::text_state(
                         format!("Could not display JSON: {error}"),
                         pane.wrap,
