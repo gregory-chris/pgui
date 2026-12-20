@@ -1,0 +1,841 @@
+mod completion;
+mod profiles;
+mod results;
+
+use crate::{
+    app::{self, CatalogRefresh, Outcome, Run, Worker},
+    db::Transaction,
+    profiles::{Profile, Store},
+    sql::{self, Analysis, completion::Catalog},
+};
+use completion::Provider;
+use gpui::{
+    App, AppContext as _, Context, Entity, InteractiveElement as _, KeyBinding, Menu, MenuItem,
+    ParentElement as _, Pixels, PromptLevel, Render, SharedString, Styled as _, Subscription, Task,
+    Window, actions, div, prelude::FluentBuilder as _, px,
+};
+use gpui_component::{
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    input::{
+        Copy, Cut, Editor, EditorState, InputEvent, Paste, RangeDecoration,
+        RangeDecorationCollection, RangeDecorationStyle, Redo, Rope, SelectAll, Undo,
+    },
+    menu::{DropdownMenu as _, PopupMenuItem},
+    resizable::{ResizableState, resizable_panel, v_resizable},
+};
+use results::ResultsPane;
+use std::{ops::Range, rc::Rc, sync::Arc, time::Duration};
+
+actions!(
+    workspace,
+    [
+        RunSql,
+        SwitchPane,
+        ShowSqlCompletions,
+        ManageConnections,
+        CloseWindow
+    ]
+);
+
+pub fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-enter", RunSql, Some("PgWorkspace")),
+        KeyBinding::new("ctrl-tab", SwitchPane, Some("PgWorkspace")),
+        KeyBinding::new(
+            "ctrl-space",
+            ShowSqlCompletions,
+            Some("Input && mode == editor"),
+        ),
+        KeyBinding::new("cmd-w", CloseWindow, Some("PgWorkspace")),
+        KeyBinding::new("cmd-q", CloseWindow, Some("PgWorkspace")),
+    ]);
+    cx.set_menus(vec![
+        Menu {
+            name: "PGUI".into(),
+            disabled: false,
+            items: vec![MenuItem::action("Quit PGUI", CloseWindow)],
+        },
+        Menu {
+            name: "Edit".into(),
+            disabled: false,
+            items: vec![
+                MenuItem::action("Undo", Undo),
+                MenuItem::action("Redo", Redo),
+                MenuItem::separator(),
+                MenuItem::action("Cut", Cut),
+                MenuItem::action("Copy", Copy),
+                MenuItem::action("Paste", Paste),
+                MenuItem::action("Select All", SelectAll),
+            ],
+        },
+        Menu {
+            name: "Query".into(),
+            disabled: false,
+            items: vec![
+                MenuItem::action("Run", RunSql),
+                MenuItem::action("Show Completions", ShowSqlCompletions),
+                MenuItem::action("Manage Connections…", ManageConnections),
+                MenuItem::action("Switch Pane", SwitchPane),
+            ],
+        },
+    ]);
+}
+
+pub struct Workspace {
+    editor: Entity<EditorState>,
+    output: Entity<ResultsPane>,
+    split: Entity<ResizableState>,
+    range_overlay: RangeDecorationCollection,
+    error_overlay: RangeDecorationCollection,
+    font: f32,
+    wrap: bool,
+    store: Store,
+    storage_error: Option<String>,
+    saving: bool,
+    running: bool,
+    confirming_close: bool,
+    worker: Option<Worker>,
+    transaction: Transaction,
+    generation: u64,
+    revision: u64,
+    standard_strings: bool,
+    catalog: Arc<Catalog>,
+    provider: Provider,
+    analysis: Option<(Arc<str>, Arc<Analysis>)>,
+    analysis_work: Option<Task<()>>,
+    decorated: Option<Range<usize>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Workspace {
+    pub fn new(loaded: Result<Store, String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        window.set_window_title("PGUI — PostgreSQL");
+        let provider = Provider::default();
+        let catalog = Arc::new(Catalog::default());
+        provider.set(true, catalog.clone());
+        let editor = cx.new(|cx| {
+            let mut editor = EditorState::new(window, cx)
+                .language("sql")
+                .line_number(true)
+                .soft_wrap(false);
+            editor.lsp_mut().completion_provider = Some(Rc::new(provider.clone()));
+            editor
+        });
+        let (range_overlay, error_overlay) = editor.update(cx, |editor, cx| {
+            editor.focus(window, cx);
+            (
+                editor.create_range_decorations_collection(Vec::new(), cx),
+                editor.create_range_decorations_collection(Vec::new(), cx),
+            )
+        });
+        let output = cx.new(|cx| ResultsPane::new(window, cx));
+        let split = cx.new(|_| ResizableState::default());
+        let (store, storage_error) = match loaded {
+            Ok(store) => (store, None),
+            Err(error) => (Store::default(), Some(error)),
+        };
+        let subscriptions = vec![
+            cx.subscribe_in(
+                &editor,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.revision = this.revision.wrapping_add(1);
+                        this.error_overlay.set(Vec::new(), cx);
+                        this.reanalyze(window, cx);
+                    }
+                },
+            ),
+            cx.observe_in(&editor, window, |this, _, _, cx| this.decorate(cx)),
+        ];
+        let weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.upgrade()
+                .is_none_or(|view| view.update(cx, |this, cx| this.request_close(window, cx)))
+        });
+        let mut this = Self {
+            editor,
+            output,
+            split,
+            range_overlay,
+            error_overlay,
+            font: 14.,
+            wrap: false,
+            store,
+            storage_error,
+            saving: false,
+            running: false,
+            confirming_close: false,
+            worker: None,
+            transaction: Transaction::Disconnected,
+            generation: 0,
+            revision: 0,
+            standard_strings: true,
+            catalog,
+            provider,
+            analysis: None,
+            analysis_work: None,
+            decorated: None,
+            _subscriptions: subscriptions,
+        };
+        if let Some(error) = this.storage_error.clone() {
+            this.feedback("Could not load connections", Some(error), None, window, cx);
+        }
+        this
+    }
+
+    fn profile(&self) -> Option<&Profile> {
+        let id = self.store.last_selected_id.as_ref()?;
+        self.store
+            .connections
+            .iter()
+            .find(|profile| &profile.id == id)
+    }
+
+    fn in_transaction(&self) -> bool {
+        matches!(self.transaction, Transaction::Active | Transaction::Failed)
+    }
+
+    fn feedback(
+        &mut self,
+        summary: impl Into<String>,
+        error: Option<String>,
+        snapshot: Option<Arc<crate::results::Snapshot>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.output.update(cx, |output, cx| {
+            output.set(summary.into(), error, snapshot, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn reanalyze(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.analysis = None;
+        if self.decorated.take().is_some() {
+            self.range_overlay.set(Vec::new(), cx);
+        }
+        let rope = self.editor.read(cx).text().clone();
+        let revision = self.revision;
+        let settings = self.standard_strings;
+        let timer = cx.background_executor().timer(Duration::from_millis(50));
+        self.analysis_work = Some(cx.spawn_in(window, async move |view, cx| {
+            timer.await;
+            let result = cx
+                .background_spawn(async move { analyze(rope, settings) })
+                .await;
+            let _ = view.update_in(cx, |this, _, cx| {
+                if this.revision == revision && this.standard_strings == settings {
+                    this.analysis = Some(result);
+                    this.decorate(cx);
+                }
+            });
+        }));
+    }
+
+    fn decorate(&mut self, cx: &mut Context<Self>) {
+        let editor = self.editor.read(cx);
+        let range = self.analysis.as_ref().and_then(|(_, analysis)| {
+            editor
+                .selected_range()
+                .is_empty()
+                .then(|| analysis.target(editor.cursor()).ok())
+                .flatten()
+        });
+        if self.decorated != range {
+            self.decorated = range.clone();
+            let color = cx.theme().primary.opacity(0.13);
+            self.range_overlay.set(
+                range
+                    .into_iter()
+                    .map(|range| {
+                        RangeDecoration::new(range)
+                            .with_style(RangeDecorationStyle::Fill)
+                            .with_color(color)
+                    })
+                    .collect(),
+                cx,
+            );
+        }
+    }
+
+    fn dismiss_completion(&self, cx: &mut Context<Self>) {
+        self.provider.invalidate();
+        self.editor
+            .update(cx, |editor, cx| editor.dismiss_lsp_overlays(cx));
+    }
+
+    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running || self.saving || self.confirming_close || window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(profile) = self.profile().cloned() else {
+            return;
+        };
+        self.dismiss_completion(cx);
+        self.editor
+            .update(cx, |editor, cx| editor.focus(window, cx));
+        self.error_overlay.set(Vec::new(), cx);
+        let editor = self.editor.read(cx);
+        let selection = editor.selected_range();
+        let caret = editor.cursor();
+        let rope = editor.text().clone();
+        let revision = self.revision;
+        let standard_strings = self.standard_strings;
+        let cached = self.analysis.clone();
+        self.running = true;
+        self.feedback(
+            format!("{} · Running…", profile.name),
+            None,
+            None,
+            window,
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            let target = cx
+                .background_spawn(async move {
+                    let (document, source) = if selection.is_empty() {
+                        let (document, analysis) =
+                            cached.unwrap_or_else(|| analyze(rope, standard_strings));
+                        let source = analysis.target(caret)?;
+                        (document, source)
+                    } else {
+                        let document: Arc<str> = rope.to_string().into();
+                        let source = sql::selection(&document, selection, standard_strings)?;
+                        (document, source)
+                    };
+                    Ok::<_, String>(Run {
+                        document,
+                        source,
+                        revision,
+                        standard_strings,
+                    })
+                })
+                .await;
+            let request = view.update_in(cx, |this, window, cx| {
+                let receiver = target.and_then(|run| {
+                    if this.worker.is_none() {
+                        this.worker = Some(Worker::spawn(profile.clone())?);
+                    }
+                    let response = this
+                        .worker
+                        .as_ref()
+                        .ok_or_else(|| "No session worker.".to_string())?
+                        .run(run);
+                    if response.is_ok() {
+                        this.generation = this.generation.wrapping_add(1);
+                    } else {
+                        this.reset_session(cx);
+                    }
+                    response
+                });
+                if let Err(error) = &receiver {
+                    this.running = false;
+                    this.feedback(
+                        format!("{} · Not run", profile.name),
+                        Some(error.clone()),
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+                receiver
+            });
+            let Ok(Ok(response)) = request else { return };
+            let result = response.recv().await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.running = false;
+                this.editor
+                    .update(cx, |editor, cx| editor.focus(window, cx));
+                match result {
+                    Ok(outcome) => this.finish(&profile.name, outcome, window, cx),
+                    Err(_) => {
+                        this.reset_session(cx);
+                        this.feedback(
+                            format!("{} · Connection lost · Outcome unknown", profile.name),
+                            Some("The session worker stopped before reporting an outcome.".into()),
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn finish(
+        &mut self,
+        profile: &str,
+        outcome: Outcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.transaction = outcome.transaction;
+        if self.transaction == Transaction::Disconnected {
+            self.generation = self.generation.wrapping_add(1);
+            self.catalog = Arc::default();
+            self.dismiss_completion(cx);
+        }
+        if self.standard_strings != outcome.standard_strings {
+            self.standard_strings = outcome.standard_strings;
+            self.dismiss_completion(cx);
+            self.reanalyze(window, cx);
+        }
+        self.provider
+            .set(self.standard_strings, self.catalog.clone());
+        let time = outcome.elapsed.as_millis();
+        match outcome.result {
+            Ok(snapshot) => {
+                let tag = snapshot
+                    .tag
+                    .trim_end_matches(|ch: char| ch.is_ascii_digit() || ch == ' ')
+                    .trim_end();
+                let is_write = ["INSERT", "UPDATE", "DELETE", "MERGE", "COPY"]
+                    .contains(&tag.split_ascii_whitespace().next().unwrap_or_default());
+                let detail = match (is_write, snapshot.affected, snapshot.columns.is_empty()) {
+                    (true, Some(1), _) => "1 row affected".into(),
+                    (true, Some(count), _) => format!("{count} rows affected"),
+                    (_, _, false) => match snapshot.rows.len() {
+                        1 => "1 row".into(),
+                        count => format!("{count} rows"),
+                    },
+                    _ => "Completed".into(),
+                };
+                self.feedback(
+                    format!("{profile} · {tag} · {detail} · {time} ms"),
+                    None,
+                    Some(Arc::new(snapshot)),
+                    window,
+                    cx,
+                );
+            }
+            Err(error) => {
+                let status = if error.outcome_unknown {
+                    "Connection lost · Outcome unknown".into()
+                } else if let Some(code) = error.code {
+                    format!("Error · {code}")
+                } else {
+                    "Error".into()
+                };
+                let mut message = error.message;
+                if let Some(detail) = error.detail {
+                    message.push_str(&format!("\nDetail: {detail}"));
+                }
+                if let Some(hint) = error.hint {
+                    message.push_str(&format!("\nHint: {hint}"));
+                }
+                if self.revision == outcome.run.revision
+                    && let Some((line, col, range)) = error
+                        .position
+                        .and_then(|pos| app::source_position(&outcome.run, pos))
+                {
+                    message.push_str(&format!("\nLine {line}, column {col}"));
+                    let color = cx.theme().danger;
+                    self.error_overlay
+                        .set(vec![RangeDecoration::new(range).with_color(color)], cx);
+                }
+                self.feedback(
+                    format!("{profile} · {status} · {time} ms"),
+                    Some(message),
+                    None,
+                    window,
+                    cx,
+                );
+            }
+        }
+        if self.transaction == Transaction::Idle {
+            self.refresh_catalog(window, cx);
+        }
+    }
+
+    fn refresh_catalog(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(receiver) = self
+            .worker
+            .as_ref()
+            .and_then(|worker| worker.catalog().ok())
+        else {
+            return;
+        };
+        let generation = self.generation;
+        cx.spawn_in(window, async move |view, cx| {
+            if let Ok(event) = receiver.recv().await {
+                let _ = view.update_in(cx, |this, _, cx| {
+                    if this.generation != generation {
+                        return;
+                    }
+                    match event {
+                        CatalogRefresh::Loaded(catalog) => {
+                            this.catalog = Arc::new(catalog);
+                            this.provider
+                                .set(this.standard_strings, this.catalog.clone());
+                        }
+                        CatalogRefresh::Disconnected => {
+                            this.transaction = Transaction::Disconnected;
+                            this.catalog = Arc::default();
+                            this.dismiss_completion(cx);
+                            this.provider
+                                .set(this.standard_strings, this.catalog.clone());
+                            cx.notify();
+                        }
+                        CatalogRefresh::Skipped => {}
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn reset_session(&mut self, cx: &mut Context<Self>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.worker = None;
+        self.transaction = Transaction::Disconnected;
+        self.catalog = Arc::default();
+        self.dismiss_completion(cx);
+        self.provider
+            .set(self.standard_strings, self.catalog.clone());
+        self.error_overlay.set(Vec::new(), cx);
+    }
+
+    fn select_profile(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running
+            || self.saving
+            || self.in_transaction()
+            || self.store.last_selected_id.as_ref() == Some(&id)
+        {
+            return;
+        }
+        let mut store = self.store.clone();
+        store.last_selected_id = Some(id);
+        self.saving = true;
+        cx.notify();
+        let save = cx.background_spawn(async move {
+            store.save()?;
+            Ok::<_, String>(store)
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = save.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.saving = false;
+                match result {
+                    Ok(store) => this.apply_profiles(store, true, window, cx),
+                    Err(error) => this.feedback(
+                        "Could not select the connection",
+                        Some(error),
+                        None,
+                        window,
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_profiles(
+        &mut self,
+        store: Store,
+        reset: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.store = store;
+        if reset {
+            self.reset_session(cx);
+            if !self.standard_strings {
+                self.standard_strings = true;
+                self.provider.set(true, self.catalog.clone());
+                self.reanalyze(window, cx);
+            }
+            self.feedback("Ready", None, None, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn manage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running
+            || self.saving
+            || self.storage_error.is_some()
+            || window.has_active_dialog(cx)
+        {
+            return;
+        }
+        self.dismiss_completion(cx);
+        let locked = self
+            .in_transaction()
+            .then(|| self.store.last_selected_id.clone())
+            .flatten();
+        let weak = cx.entity().downgrade();
+        profiles::open(
+            self.store.clone(),
+            locked,
+            window,
+            cx,
+            move |store, reset, window, cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |this, cx| this.apply_profiles(store, reset, window, cx));
+                }
+            },
+        );
+    }
+
+    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.running || self.saving || self.confirming_close {
+            return false;
+        }
+        if !self.in_transaction() {
+            return true;
+        }
+        self.confirming_close = true;
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Close with an open transaction?",
+            Some("Closing the window disconnects this session and rolls back uncommitted changes."),
+            &["Keep window open", "Discard transaction"],
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            let answer = answer.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.confirming_close = false;
+                if answer == Ok(1) {
+                    this.reset_session(cx);
+                    window.remove_window();
+                }
+            });
+        })
+        .detach();
+        false
+    }
+}
+
+fn analyze(rope: Rope, settings: bool) -> (Arc<str>, Arc<Analysis>) {
+    let document: Arc<str> = rope.to_string().into();
+    let analysis = Arc::new(sql::analyze(&document, settings));
+    (document, analysis)
+}
+
+fn toolbar_button(id: &'static str, text: impl Into<SharedString>) -> Button {
+    Button::new(id).label(text).small().outline()
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        let blocked = self.running || self.saving || self.confirming_close;
+        let toolbar_bg = cx.theme().background;
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let weak = cx.entity().downgrade();
+        let selected = self.profile();
+        let label = selected
+            .map(|profile| profile.name.clone())
+            .unwrap_or_else(|| {
+                if self.store.connections.is_empty() {
+                    "Add connection…".into()
+                } else {
+                    "Choose connection…".into()
+                }
+            });
+        let tooltip = selected
+            .map(|profile| format!("{} · {}:{}", profile.database, profile.host, profile.port));
+        let connections = self
+            .store
+            .connections
+            .iter()
+            .map(|profile| (profile.id.clone(), profile.name.clone()))
+            .collect::<Vec<_>>();
+        let selected_id = self.store.last_selected_id.clone();
+        let selector = toolbar_button("connection", label)
+            .disabled(blocked || self.in_transaction() || self.storage_error.is_some())
+            .when_some(tooltip, |button, tooltip| button.tooltip(tooltip));
+        let selector = if connections.is_empty() {
+            gpui::IntoElement::into_any_element(
+                selector.on_click(cx.listener(|this, _, window, cx| this.manage(window, cx))),
+            )
+        } else {
+            gpui::IntoElement::into_any_element(selector.dropdown_menu(move |mut menu, _, _| {
+                for (id, name) in &connections {
+                    let view = weak.clone();
+                    let checked = selected_id.as_ref() == Some(id);
+                    let id = id.clone();
+                    menu = menu.item(PopupMenuItem::new(name.clone()).checked(checked).on_click(
+                        move |_, window, cx| {
+                            if let Some(view) = view.upgrade() {
+                                view.update(cx, |this, cx| {
+                                    this.select_profile(id.clone(), window, cx)
+                                });
+                            }
+                        },
+                    ));
+                }
+                menu
+            }))
+        };
+        let status = match self.transaction {
+            Transaction::Active => "In transaction",
+            Transaction::Failed => "Transaction failed",
+            _ => "",
+        };
+        let available = (window.viewport_size().height - px(46.)).max(px(350.));
+        let editor_height = (available * 0.4).clamp(px(145.), available - px(175.));
+        div()
+            .id("workspace")
+            .key_context("PgWorkspace")
+            .on_action(cx.listener(|this, _: &RunSql, window, cx| this.run(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &ManageConnections, window, cx| this.manage(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
+                if this.request_close(window, cx) {
+                    window.remove_window();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShowSqlCompletions, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    this.editor
+                        .update(cx, |editor, cx| editor.show_completions(window, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SwitchPane, window, cx| {
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                if this.output.read(cx).focused(window, cx) {
+                    this.editor
+                        .update(cx, |editor, cx| editor.focus(window, cx));
+                } else {
+                    this.output
+                        .update(cx, |output, cx| output.focus(window, cx));
+                }
+            }))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(toolbar_bg)
+            .text_color(cx.theme().foreground)
+            .child(
+                div()
+                    .h(px(46.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(selector)
+                    .child(
+                        toolbar_button("manage", "Manage Connections…")
+                            .disabled(blocked || self.storage_error.is_some())
+                            .on_click(cx.listener(|this, _, window, cx| this.manage(window, cx))),
+                    )
+                    .child(div().flex_1().text_sm().text_color(muted).child(status))
+                    .child(
+                        Button::new("run")
+                            .label(if self.running {
+                                "Running…"
+                            } else {
+                                "Run ⌘↩"
+                            })
+                            .small()
+                            .primary()
+                            .disabled(blocked || self.profile().is_none())
+                            .on_click(cx.listener(|this, _, window, cx| this.run(window, cx))),
+                    ),
+            )
+            .child(
+                div().flex_1().min_h_0().overflow_hidden().child(
+                    v_resizable("panes")
+                        .with_state(&self.split)
+                        .child(
+                            resizable_panel()
+                                .size(editor_height)
+                                .size_range(px(145.)..Pixels::MAX)
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .h(px(36.))
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .px_3()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .text_color(muted)
+                                                        .child("SQL EDITOR"),
+                                                )
+                                                .child(div().flex_1())
+                                                .child(
+                                                    toolbar_button("sql-font-down", "A−")
+                                                        .tooltip("Decrease editor font size")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.font = (this.font - 1.).max(9.);
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
+                                                    toolbar_button("sql-font-up", "A+")
+                                                        .tooltip("Increase editor font size")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.font = (this.font + 1.).min(28.);
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
+                                                    toolbar_button("sql-wrap", "Wrap")
+                                                        .selected(self.wrap)
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.wrap = !this.wrap;
+                                                                this.editor.update(
+                                                                    cx,
+                                                                    |editor, cx| {
+                                                                        editor.set_soft_wrap(
+                                                                            this.wrap, window, cx,
+                                                                        )
+                                                                    },
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    toolbar_button(
+                                                        "reset-split",
+                                                        "Reset Panel Sizes",
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.split
+                                                            .update(cx, |split, _| split.clear());
+                                                        cx.notify();
+                                                    })),
+                                                ),
+                                        )
+                                        .child(
+                                            div().flex_1().min_h_0().overflow_hidden().child(
+                                                Editor::new(&self.editor)
+                                                    .h(gpui::relative(1.))
+                                                    .bordered(false)
+                                                    .text_size(px(self.font)),
+                                            ),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            resizable_panel()
+                                .size(available - editor_height)
+                                .size_range(px(175.)..Pixels::MAX)
+                                .child(self.output.clone()),
+                        ),
+                ),
+            )
+    }
+}

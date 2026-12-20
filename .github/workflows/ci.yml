@@ -1,0 +1,62 @@
+name: macOS CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # This runner validates current Homebrew bottles, not the macOS 15 floor.
+  MACOSX_DEPLOYMENT_TARGET: "26.0"
+
+jobs:
+  verify:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: taiki-e/install-action@v2.91.5
+        with:
+          tool: cargo-audit,cargo-deny
+      - name: Install build dependencies
+        run: |
+          test "$(uname -m)" = arm64
+          brew install libpq
+          libpq="$(brew --prefix libpq)"
+          echo "PQ_LIB_DIR=$libpq/lib" >> "$GITHUB_ENV"
+          echo "PG_CONFIG_AARCH64_APPLE_DARWIN=$libpq/bin/pg_config" >> "$GITHUB_ENV"
+      - run: cargo fmt --all -- --check
+      - run: cargo build --locked
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo audit
+      - run: cargo deny --locked check
+      - name: Verify native bundle on the CI host
+        run: python3 scripts/package-macos.py --deployment-target "$MACOSX_DEPLOYMENT_TARGET"
+
+  postgres:
+    runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["15", "18"]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run client tests against disposable PostgreSQL ${{ matrix.postgres }}
+        env:
+          POSTGRES_VERSION: ${{ matrix.postgres }}
+        run: |
+          test "$(uname -m)" = arm64
+          formula="postgresql@$POSTGRES_VERSION"
+          brew install libpq "$formula"
+          bash scripts/test-postgres.sh "$formula"

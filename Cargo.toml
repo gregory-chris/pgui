@@ -1,0 +1,23 @@
+[package]
+name = "pgui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+csv = "1"
+dirs = "7"
+gpui = { version = "=0.3.0", default-features = false }
+gpui-component = { version = "1.0.0", features = ["tree-sitter-sql"] }
+gpui-kit-assets = "1.0.0"
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["runtime_shaders"] }
+libpq = "6.0.1"
+log = { version = "0.4", features = ["max_level_debug"] }
+lsp-types = "0.97"
+pg_query = "18.1.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
+smol = "2"
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
