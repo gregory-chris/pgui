@@ -1,0 +1,10 @@
+---
+description: Statement targeting, database session ownership and execution invariants
+alwaysApply: true
+---
+
+# SQL execution
+
+- Run and ⌘Enter use the same statement range as the highlight. Ambiguous boundaries dispatch nothing; completion never changes what runs.
+- Keep libpq on the session worker. Never replay a command after an uncertain dispatch.
+- Use server metadata and one owned result snapshot. Switching Table/JSON never sends SQL.

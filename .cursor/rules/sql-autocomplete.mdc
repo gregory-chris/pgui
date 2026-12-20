@@ -1,0 +1,10 @@
+---
+description: PostgreSQL completion scope, source resolution and catalog isolation
+alwaysApply: true
+---
+
+# SQL autocomplete
+
+- Suggest only candidates appropriate to the clause. Resolve columns from the whole current statement, including SQL after the caret.
+- Fall back to columns across the search path only when there is no source reference. An unresolved source must not suggest unrelated columns.
+- Use an asynchronous, session-scoped catalog and discard stale popup responses. Accepting a suggestion edits the identifier fragment and never executes SQL.

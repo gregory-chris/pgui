@@ -1,0 +1,10 @@
+---
+description: Product scope and source of truth for the macOS PostgreSQL client
+alwaysApply: true
+---
+
+# Project scope
+
+- Read `postgres-client-spec.md` for behavior and `implementation-plan.md` for sequencing. Flag conflicts instead of silently changing the contract.
+- Build v1 in Rust + GPUI for macOS. Keep SQL analysis and result conversion independent of GPUI.
+- Use synthetic SQL, profiles and catalog fixtures. Keep real credentials, connection files and customer data out of the repo and agent output.

@@ -1,0 +1,23 @@
+# Cargo builds and macOS distribution output
+/target/
+/dist/
+*.app/
+*.dSYM/
+*.dmg
+*.pkg
+
+# Local editor and macOS files
+.DS_Store
+/.idea/
+/.vscode/settings.json
+/.cursor/local/
+
+# Local development credentials and profiles
+.env
+.env.*
+!.env.example
+!.env.*.example
+.pgpass
+/.pgui/
+
+# Keep Cargo.lock and shared .cursor rules and skills tracked.
