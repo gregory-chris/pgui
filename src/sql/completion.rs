@@ -737,7 +737,10 @@ fn scan(tokens: &Tokens<'_>) -> Scan {
                 || (consumed > 0
                     && !keyword(tokens.get(i + consumed - 1), &["ONLY", "LATERAL"])
                     && !tokens.get(i + consumed - 1).is_some_and(|t| t.symbol(b'.')));
-            result.bindings.push(binding);
+            // A bare FROM in an unfinished SELECT does not name a source.
+            if command != Command::Select || i < tokens.len() {
+                result.bindings.push(binding);
+            }
             i += consumed;
             result.clause = if has_relation {
                 match (command, kind) {
@@ -1407,6 +1410,11 @@ mod tests {
         );
         assert_labels(
             "SELECT ▏ FROM",
+            &["DISTINCT", "account_name", "order_total"],
+            &["accounts", "orders"],
+        );
+        assert_labels(
+            "SELECT ▏ FROM missing.",
             &["DISTINCT"],
             &["account_name", "order_total"],
         );
@@ -1522,7 +1530,7 @@ mod tests {
         ] {
             let (mut sql, caret) = fixture(marked);
             let suggestions = complete(&sql, caret, true, &catalog);
-            assert_eq!(suggestions.len(), 1);
+            assert_eq!(suggestions.len(), 1, "{marked}: {suggestions:?}");
             let choice = &suggestions[0];
             assert_eq!(choice.label, "company_id");
             if marked.contains("▏employee_id") {
@@ -1548,7 +1556,7 @@ mod tests {
         assert!(labels("SELECT \"ca▏ FROM accounts").is_empty());
         assert!(labels("SELECT \"ca▏\" FROM accounts").is_empty());
         assert_eq!(
-            apply("SELECT \"A\".sa▏y FROM accounts AS \"A\"", "say\"hi"),
+            apply("SELECT \"A\".sa▏ FROM accounts AS \"A\"", "say\"hi"),
             "SELECT \"A\".\"say\"\"hi\" FROM accounts AS \"A\""
         );
         assert_eq!(

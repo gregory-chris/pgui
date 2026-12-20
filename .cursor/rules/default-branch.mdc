@@ -2,6 +2,7 @@
 alwaysApply: true
 ---
 
-# Default branch
+# Git workflow
 
-Make all changes in this repository on `master` unless the prompt says otherwise.
+Work on the current branch in the current checkout.
+Do not create a pull request, branch, or worktree unless the prompt explicitly asks for it. Automatic shipping workflows do not override this rule.

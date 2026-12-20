@@ -567,12 +567,16 @@ fn manual_catalog_refresh_uses_the_live_idle_session() {
             .unwrap()
     };
     let refresh = || worker.catalog().unwrap().recv_blocking().unwrap();
-    assert!(matches!(refresh(), CatalogRefresh::Disconnected));
+    let CatalogRefresh::Ready {
+        catalog: Ok(_),
+        session_id: initial_session,
+        ..
+    } = refresh()
+    else {
+        panic!("initial catalog load failed")
+    };
     let initial = run("SELECT 1");
-    assert!(matches!(
-        refresh(),
-        CatalogRefresh::Ready { catalog: Ok(_), .. }
-    ));
+    assert_eq!(initial.session_id, Some(initial_session));
     assert_eq!(run("BEGIN").session_id, initial.session_id);
     run("CREATE TEMP TABLE fixture_catalog (only_here int)")
         .result
@@ -592,18 +596,19 @@ fn manual_catalog_refresh_uses_the_live_idle_session() {
             .iter()
             .any(|r| r.name == "fixture_catalog" && r.columns == ["only_here"])
     );
-    run("SELECT pg_terminate_backend(pg_backend_pid())")
-        .result
-        .unwrap_err();
-    assert!(matches!(refresh(), CatalogRefresh::Disconnected));
-    assert_ne!(run("SELECT 1").session_id, initial.session_id);
+    let disconnected = run("SELECT pg_terminate_backend(pg_backend_pid())");
+    disconnected.result.unwrap_err();
+    assert_eq!(disconnected.session_id, None);
     let CatalogRefresh::Ready {
         catalog: Ok(catalog),
+        session_id: reconnected_session,
         ..
     } = refresh()
     else {
         panic!("catalog refresh failed")
     };
+    assert_ne!(reconnected_session, initial_session);
+    assert_eq!(run("SELECT 1").session_id, Some(reconnected_session));
     assert!(
         catalog
             .relations
