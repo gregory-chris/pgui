@@ -139,6 +139,10 @@ impl ResultsPane {
         self.focus.contains_focused(window, cx)
     }
 
+    pub fn is_saving(&self) -> bool {
+        self.saving
+    }
+
     fn text_state(
         text: impl Into<SharedString>,
         wrap: bool,
@@ -537,7 +541,7 @@ impl TableDelegate for ResultGrid {
     }
 
     fn cell_label(&self, row: usize, col: usize, _: &App) -> Option<SharedString> {
-        Some(self.cell(row, col).unwrap_or("NULL").to_owned().into())
+        Some(preview(self.cell(row, col).unwrap_or("NULL"), false, false).into())
     }
 
     fn render_empty(

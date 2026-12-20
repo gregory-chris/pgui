@@ -1,5 +1,3 @@
-use serde::ser::{Error as _, SerializeMap, SerializeSeq};
-use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::io::{self, Write};
@@ -17,6 +15,7 @@ pub struct Snapshot {
     pub rows: Vec<Vec<Option<String>>>,
     pub tag: String,
     pub affected: Option<u64>,
+    pub too_large: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,8 +26,23 @@ pub enum Format {
 
 impl Snapshot {
     pub fn json(&self) -> Result<String, String> {
+        self.json_with_budget(16 * 1024 * 1024)
+    }
+
+    fn json_with_budget(&self, budget: usize) -> Result<String, String> {
         self.check_shape()?;
-        serde_json::to_string_pretty(&JsonRows(self)).map_err(|error| error.to_string())
+        let mut output = Preview {
+            bytes: Vec::new(),
+            budget,
+        };
+        self.write_json(&mut output).map_err(|error| {
+            if error.kind() == io::ErrorKind::FileTooLarge {
+                "Result is too large for JSON preview. Use Table or Download Results…".into()
+            } else {
+                error.to_string()
+            }
+        })?;
+        String::from_utf8(output.bytes).map_err(|error| error.to_string())
     }
 
     pub fn export(&self, path: &Path, format: Format) -> Result<(), String> {
@@ -45,7 +59,7 @@ impl Snapshot {
                 .map_err(|error| export_error("write CSV", path, &error))?,
             Format::Json => {
                 let mut writer = io::BufWriter::new(temp.as_file_mut());
-                serde_json::to_writer_pretty(&mut writer, &JsonRows(self))
+                self.write_json(&mut writer)
                     .map_err(|error| export_error("write JSON", path, &error))?;
                 writer
                     .flush()
@@ -61,6 +75,9 @@ impl Snapshot {
     }
 
     fn check_shape(&self) -> Result<(), String> {
+        if self.too_large {
+            return Err("The result exceeded the display and download limit.".into());
+        }
         let expected = self.columns.len();
         if let Some((index, row)) = self
             .rows
@@ -87,6 +104,59 @@ impl Snapshot {
             writer.write_record(row.iter().map(|cell| cell.as_deref().unwrap_or_default()))?;
         }
         writer.flush()?;
+        Ok(())
+    }
+
+    fn write_json(&self, mut output: impl Write) -> io::Result<()> {
+        let keys = json_keys(&self.columns);
+        output.write_all(b"[")?;
+        for (row_index, row) in self.rows.iter().enumerate() {
+            output.write_all(if row_index == 0 { b"\n  {" } else { b",\n  {" })?;
+            for (column_index, ((key, column), cell)) in
+                keys.iter().zip(&self.columns).zip(row).enumerate()
+            {
+                output.write_all(if column_index == 0 {
+                    b"\n    "
+                } else {
+                    b",\n    "
+                })?;
+                serde_json::to_writer(&mut output, key)?;
+                output.write_all(b": ")?;
+                let value = json_cell(column.oid, cell.as_deref()).map_err(|kind| {
+                    io::Error::other(format!(
+                        "Invalid PostgreSQL {kind} in result row {}, column {}.",
+                        row_index + 1,
+                        column_index + 1
+                    ))
+                })?;
+                match value {
+                    JsonCell::Null => output.write_all(b"null")?,
+                    JsonCell::Boolean(value) => serde_json::to_writer(&mut output, &value)?,
+                    JsonCell::Number(raw) => output.write_all(raw.get().as_bytes())?,
+                    JsonCell::Json(raw) => pretty_embedded_json(&mut output, raw.get())?,
+                    JsonCell::Text(value) => serde_json::to_writer(&mut output, value)?,
+                }
+            }
+            output.write_all(if row.is_empty() { b"}" } else { b"\n  }" })?;
+        }
+        output.write_all(if self.rows.is_empty() { b"]" } else { b"\n]" })
+    }
+}
+
+struct Preview {
+    bytes: Vec<u8>,
+    budget: usize,
+}
+
+impl Write for Preview {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.budget - self.bytes.len() {
+            return Err(io::Error::from(io::ErrorKind::FileTooLarge));
+        }
+        self.bytes.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
@@ -120,57 +190,11 @@ fn json_keys(columns: &[Column]) -> Vec<String> {
         .collect()
 }
 
-struct JsonRows<'a>(&'a Snapshot);
-
-impl Serialize for JsonRows<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let keys = json_keys(&self.0.columns);
-        let mut sequence = serializer.serialize_seq(Some(self.0.rows.len()))?;
-        for (index, row) in self.0.rows.iter().enumerate() {
-            sequence.serialize_element(&JsonRow {
-                keys: &keys,
-                columns: &self.0.columns,
-                row,
-                index,
-            })?;
-        }
-        sequence.end()
-    }
-}
-
-struct JsonRow<'a> {
-    keys: &'a [String],
-    columns: &'a [Column],
-    row: &'a [Option<String>],
-    index: usize,
-}
-
-impl Serialize for JsonRow<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut object = serializer.serialize_map(Some(self.keys.len()))?;
-        for (index, ((key, column), cell)) in
-            self.keys.iter().zip(self.columns).zip(self.row).enumerate()
-        {
-            let value = json_cell(column.oid, cell.as_deref()).map_err(|kind| {
-                S::Error::custom(format!(
-                    "Invalid PostgreSQL {kind} in result row {}, column {}.",
-                    self.index + 1,
-                    index + 1
-                ))
-            })?;
-            object.serialize_entry(key, &value)?;
-        }
-        object.end()
-    }
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
 enum JsonCell<'a> {
     Null,
     Boolean(bool),
     Number(&'a RawValue),
-    Json(Box<RawValue>),
+    Json(&'a RawValue),
     Text(&'a str),
 }
 
@@ -196,70 +220,75 @@ fn json_cell(oid: u32, text: Option<&str>) -> Result<JsonCell<'_>, &'static str>
             _ => Err("number"),
         },
         // json, jsonb
-        114 | 3802 => pretty_embedded_json(text).map(JsonCell::Json),
+        114 | 3802 => serde_json::from_str::<&RawValue>(text)
+            .map(JsonCell::Json)
+            .map_err(|_| "JSON"),
         _ => Ok(JsonCell::Text(text)),
     }
 }
 
-fn pretty_embedded_json(text: &str) -> Result<Box<RawValue>, &'static str> {
-    let raw = serde_json::from_str::<&RawValue>(text).map_err(|_| "JSON")?;
-    let mut formatted = String::new();
-    let mut chars = raw.get().chars().peekable();
+fn pretty_embedded_json(mut output: impl Write, raw: &str) -> io::Result<()> {
+    let mut bytes = raw.bytes().peekable();
     // The raw fragment starts at a field of an object inside the result array.
     let mut depth = 2;
     let mut quoted = false;
     let mut escaped = false;
-    let is_space = |c: &char| matches!(c, ' ' | '\n' | '\r' | '\t');
+    let is_space = |c: &u8| matches!(c, b' ' | b'\n' | b'\r' | b'\t');
 
-    while let Some(c) = chars.next() {
+    while let Some(c) = bytes.next() {
         if quoted {
-            formatted.push(c);
+            output.write_all(&[c])?;
             if escaped {
                 escaped = false;
-            } else if c == '\\' {
+            } else if c == b'\\' {
                 escaped = true;
-            } else if c == '"' {
+            } else if c == b'"' {
                 quoted = false;
             }
             continue;
         }
         match c {
-            '"' => {
+            b'"' => {
                 quoted = true;
-                formatted.push(c);
+                output.write_all(&[c])?;
             }
-            '[' | '{' => {
-                formatted.push(c);
-                while chars.next_if(is_space).is_some() {}
-                if let Some(close) = chars.next_if_eq(&if c == '[' { ']' } else { '}' }) {
-                    formatted.push(close);
+            b'[' | b'{' => {
+                output.write_all(&[c])?;
+                while bytes.next_if(is_space).is_some() {}
+                if let Some(close) = bytes.next_if_eq(&if c == b'[' { b']' } else { b'}' }) {
+                    output.write_all(&[close])?;
                 } else {
                     depth += 1;
-                    indent(&mut formatted, depth);
+                    indent(&mut output, depth)?;
                 }
             }
-            ']' | '}' => {
+            b']' | b'}' => {
                 depth -= 1;
-                indent(&mut formatted, depth);
-                formatted.push(c);
+                indent(&mut output, depth)?;
+                output.write_all(&[c])?;
             }
-            ',' => {
-                formatted.push(c);
-                indent(&mut formatted, depth);
+            b',' => {
+                output.write_all(b",")?;
+                indent(&mut output, depth)?;
             }
-            ':' => formatted.push_str(": "),
+            b':' => output.write_all(b": ")?,
             c if is_space(&c) => {}
-            _ => formatted.push(c),
+            _ => output.write_all(&[c])?,
         }
     }
-    RawValue::from_string(formatted).map_err(|_| "JSON")
+    Ok(())
 }
 
-fn indent(output: &mut String, depth: usize) {
-    output.push('\n');
-    for _ in 0..depth {
-        output.push_str("  ");
+fn indent(output: &mut impl Write, depth: usize) -> io::Result<()> {
+    const SPACES: [u8; 64] = [b' '; 64];
+    output.write_all(b"\n")?;
+    let mut remaining = depth * 2;
+    while remaining > 0 {
+        let chunk = remaining.min(SPACES.len());
+        output.write_all(&SPACES[..chunk])?;
+        remaining -= chunk;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -282,6 +311,7 @@ mod tests {
                 .collect(),
             tag: "SELECT".into(),
             affected: None,
+            too_large: false,
         }
     }
 
@@ -389,6 +419,18 @@ mod tests {
   }
 ]"#
         );
+        Ok(())
+    }
+
+    #[test]
+    fn preview_limit_leaves_full_json_export_available() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("full.json");
+        let result = snapshot(&[("a", 114)], &[&[Some(r#"[[{"a":"💡"}]]"#)]]);
+        let error = result.json_with_budget(24).unwrap_err();
+        assert!(error.contains("too large for JSON preview"));
+        result.export(&path, Format::Json)?;
+        assert_eq!(fs::read_to_string(path)?, result.json()?);
         Ok(())
     }
 

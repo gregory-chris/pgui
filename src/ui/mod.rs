@@ -4,7 +4,7 @@ mod results;
 
 use crate::{
     app::{self, CatalogRefresh, Outcome, Run, Worker},
-    db::Transaction,
+    db::{RunControl, Transaction},
     profiles::{Profile, Store},
     sql::{self, Analysis, completion::Catalog},
 };
@@ -25,12 +25,13 @@ use gpui_component::{
     resizable::{ResizableState, resizable_panel, v_resizable},
 };
 use results::ResultsPane;
-use std::{ops::Range, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc, time::Duration};
 
 actions!(
     workspace,
     [
         RunSql,
+        StopSql,
         SwitchPane,
         ShowSqlCompletions,
         ManageConnections,
@@ -47,8 +48,9 @@ pub fn init(cx: &mut App) {
             ShowSqlCompletions,
             Some("Input && mode == editor"),
         ),
-        KeyBinding::new("cmd-w", CloseWindow, Some("PgWorkspace")),
-        KeyBinding::new("cmd-q", CloseWindow, Some("PgWorkspace")),
+        KeyBinding::new("cmd-.", StopSql, Some("PgWorkspace")),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-q", CloseWindow, None),
     ]);
     cx.set_menus(vec![
         Menu {
@@ -74,6 +76,7 @@ pub fn init(cx: &mut App) {
             disabled: false,
             items: vec![
                 MenuItem::action("Run", RunSql),
+                MenuItem::action("Stop", StopSql),
                 MenuItem::action("Show Completions", ShowSqlCompletions),
                 MenuItem::action("Manage Connections…", ManageConnections),
                 MenuItem::action("Switch Pane", SwitchPane),
@@ -93,14 +96,21 @@ pub struct Workspace {
     store: Store,
     storage_error: Option<String>,
     saving: bool,
+    profile_writing: Rc<Cell<bool>>,
     running: bool,
+    run_control: Option<Arc<RunControl>>,
     confirming_close: bool,
+    close_after_run: bool,
     worker: Option<Worker>,
     transaction: Transaction,
     generation: u64,
+    session_id: Option<u64>,
     revision: u64,
     standard_strings: bool,
     catalog: Arc<Catalog>,
+    catalog_attempted: bool,
+    catalog_loading: bool,
+    catalog_status: Option<String>,
     provider: Provider,
     analysis: Option<(Arc<str>, Arc<Analysis>)>,
     analysis_work: Option<Task<()>>,
@@ -150,6 +160,22 @@ impl Workspace {
             cx.observe_in(&editor, window, |this, _, _, cx| this.decorate(cx)),
         ];
         let weak = cx.entity().downgrade();
+        let for_menu = weak.clone();
+        let handle = window.window_handle();
+        App::on_action(cx, move |_: &CloseWindow, cx| {
+            let for_menu = for_menu.clone();
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    if let Some(view) = for_menu.upgrade() {
+                        view.update(cx, |this, cx| {
+                            if this.request_close(window, cx) {
+                                window.remove_window();
+                            }
+                        });
+                    }
+                });
+            });
+        });
         window.on_window_should_close(cx, move |window, cx| {
             weak.upgrade()
                 .is_none_or(|view| view.update(cx, |this, cx| this.request_close(window, cx)))
@@ -165,14 +191,21 @@ impl Workspace {
             store,
             storage_error,
             saving: false,
+            profile_writing: Rc::default(),
             running: false,
+            run_control: None,
             confirming_close: false,
+            close_after_run: false,
             worker: None,
             transaction: Transaction::Disconnected,
             generation: 0,
+            session_id: None,
             revision: 0,
             standard_strings: true,
             catalog,
+            catalog_attempted: false,
+            catalog_loading: false,
+            catalog_status: None,
             provider,
             analysis: None,
             analysis_work: None,
@@ -284,6 +317,9 @@ impl Workspace {
         let revision = self.revision;
         let standard_strings = self.standard_strings;
         let cached = self.analysis.clone();
+        let control = Arc::new(RunControl::default());
+        self.run_control = Some(control.clone());
+        let timeout = Duration::from_secs(u64::from(self.store.query_timeout_minutes) * 60);
         self.running = true;
         self.feedback(
             format!("{} · Running…", profile.name),
@@ -314,6 +350,13 @@ impl Workspace {
                 })
                 .await;
             let request = view.update_in(cx, |this, window, cx| {
+                if control.stopped() {
+                    this.running = false;
+                    this.run_control = None;
+                    this.feedback("Query stopped", None, None, window, cx);
+                    this.finish_close(window, cx);
+                    return Err("Stopped before dispatch.".into());
+                }
                 let receiver = target.and_then(|run| {
                     if this.worker.is_none() {
                         this.worker = Some(Worker::spawn(profile.clone())?);
@@ -322,16 +365,15 @@ impl Workspace {
                         .worker
                         .as_ref()
                         .ok_or_else(|| "No session worker.".to_string())?
-                        .run(run);
-                    if response.is_ok() {
-                        this.generation = this.generation.wrapping_add(1);
-                    } else {
+                        .run(run, control, timeout);
+                    if response.is_err() {
                         this.reset_session(cx);
                     }
                     response
                 });
                 if let Err(error) = &receiver {
                     this.running = false;
+                    this.run_control = None;
                     this.feedback(
                         format!("{} · Not run", profile.name),
                         Some(error.clone()),
@@ -346,6 +388,7 @@ impl Workspace {
             let result = response.recv().await;
             let _ = view.update_in(cx, |this, window, cx| {
                 this.running = false;
+                this.run_control = None;
                 this.editor
                     .update(cx, |editor, cx| editor.focus(window, cx));
                 match result {
@@ -361,9 +404,17 @@ impl Workspace {
                         );
                     }
                 }
+                this.finish_close(window, cx);
             });
         })
         .detach();
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        if let Some(control) = &self.run_control {
+            control.stop();
+            cx.notify();
+        }
     }
 
     fn finish(
@@ -374,10 +425,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.transaction = outcome.transaction;
-        if self.transaction == Transaction::Disconnected {
-            self.generation = self.generation.wrapping_add(1);
-            self.catalog = Arc::default();
-            self.dismiss_completion(cx);
+        if self.session_id != outcome.session_id {
+            self.session_id = outcome.session_id;
+            self.clear_catalog(cx);
         }
         if self.standard_strings != outcome.standard_strings {
             self.standard_strings = outcome.standard_strings;
@@ -398,23 +448,40 @@ impl Workspace {
                 let detail = match (is_write, snapshot.affected, snapshot.columns.is_empty()) {
                     (true, Some(1), _) => "1 row affected".into(),
                     (true, Some(count), _) => format!("{count} rows affected"),
+                    (_, Some(1), _) if snapshot.too_large => "1 row".into(),
+                    (_, Some(count), _) if snapshot.too_large => format!("{count} rows"),
                     (_, _, false) => match snapshot.rows.len() {
                         1 => "1 row".into(),
                         count => format!("{count} rows"),
                     },
                     _ => "Completed".into(),
                 };
+                let disconnected = if self.transaction == Transaction::Disconnected {
+                    " · Session closed"
+                } else {
+                    ""
+                };
+                let limit = if snapshot.too_large {
+                    " · Result too large to display or download"
+                } else {
+                    ""
+                };
                 self.feedback(
-                    format!("{profile} · {tag} · {detail} · {time} ms"),
+                    format!("{profile} · {tag} · {detail}{limit}{disconnected} · {time} ms"),
                     None,
-                    Some(Arc::new(snapshot)),
+                    (!snapshot.too_large).then(|| Arc::new(snapshot)),
                     window,
                     cx,
                 );
             }
             Err(error) => {
                 let status = if error.outcome_unknown {
-                    "Connection lost · Outcome unknown".into()
+                    error.interruption.map_or_else(
+                        || "Connection lost · Outcome unknown".into(),
+                        |reason| format!("{} · Outcome unknown", reason.label()),
+                    )
+                } else if let Some(reason) = error.interruption {
+                    reason.label().into()
                 } else if let Some(code) = error.code {
                     format!("Error · {code}")
                 } else {
@@ -446,12 +513,23 @@ impl Workspace {
                 );
             }
         }
-        if self.transaction == Transaction::Idle {
+        self.load_initial_catalog(window, cx);
+    }
+
+    fn load_initial_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.catalog_attempted && !self.close_after_run {
             self.refresh_catalog(window, cx);
         }
     }
 
-    fn refresh_catalog(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn refresh_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running
+            || self.catalog_loading
+            || self.transaction != Transaction::Idle
+            || self.session_id.is_none()
+        {
+            return;
+        }
         let Some(receiver) = self
             .worker
             .as_ref()
@@ -459,49 +537,72 @@ impl Workspace {
         else {
             return;
         };
+        let attempted = self.catalog_attempted;
+        self.catalog_attempted = true;
+        self.catalog_loading = true;
+        self.catalog_status = None;
+        cx.notify();
         let generation = self.generation;
         cx.spawn_in(window, async move |view, cx| {
-            if let Ok(event) = receiver.recv().await {
-                let _ = view.update_in(cx, |this, _, cx| {
-                    if this.generation != generation {
-                        return;
+            let event = receiver.recv().await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.catalog_loading = false;
+                match event {
+                    Ok(CatalogRefresh::Loaded(catalog)) => {
+                        this.catalog = Arc::new(catalog);
+                        this.dismiss_completion(cx);
+                        this.provider
+                            .set(this.standard_strings, this.catalog.clone());
                     }
-                    match event {
-                        CatalogRefresh::Loaded(catalog) => {
-                            this.catalog = Arc::new(catalog);
-                            this.provider
-                                .set(this.standard_strings, this.catalog.clone());
-                        }
-                        CatalogRefresh::Disconnected => {
-                            this.transaction = Transaction::Disconnected;
-                            this.catalog = Arc::default();
-                            this.dismiss_completion(cx);
-                            this.provider
-                                .set(this.standard_strings, this.catalog.clone());
-                            cx.notify();
-                        }
-                        CatalogRefresh::Skipped => {}
+                    Ok(CatalogRefresh::Disconnected) => {
+                        this.transaction = Transaction::Disconnected;
+                        this.session_id = None;
+                        this.clear_catalog(cx);
+                        this.catalog_status = Some("Catalog refresh lost the connection".into());
                     }
-                });
-            }
+                    Err(_) => {
+                        this.reset_session(cx);
+                        this.catalog_status = Some("Catalog refresh lost the connection".into());
+                    }
+                    Ok(CatalogRefresh::Failed(error)) => this.catalog_status = Some(error),
+                    Ok(CatalogRefresh::Skipped) => {
+                        this.catalog_attempted = attempted;
+                        this.load_initial_catalog(window, cx);
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
 
     fn reset_session(&mut self, cx: &mut Context<Self>) {
-        self.generation = self.generation.wrapping_add(1);
         self.worker = None;
         self.transaction = Transaction::Disconnected;
+        self.session_id = None;
+        self.clear_catalog(cx);
+        self.error_overlay.set(Vec::new(), cx);
+    }
+
+    fn clear_catalog(&mut self, cx: &mut Context<Self>) {
+        self.generation = self.generation.wrapping_add(1);
         self.catalog = Arc::default();
+        self.catalog_attempted = false;
+        self.catalog_loading = false;
+        self.catalog_status = None;
         self.dismiss_completion(cx);
         self.provider
             .set(self.standard_strings, self.catalog.clone());
-        self.error_overlay.set(Vec::new(), cx);
     }
 
     fn select_profile(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.running
             || self.saving
+            || self.confirming_close
+            || window.has_active_dialog(cx)
             || self.in_transaction()
             || self.store.last_selected_id.as_ref() == Some(&id)
         {
@@ -511,7 +612,7 @@ impl Workspace {
         store.last_selected_id = Some(id);
         self.saving = true;
         cx.notify();
-        let save = cx.background_spawn(async move {
+        let save = smol::unblock(move || {
             store.save()?;
             Ok::<_, String>(store)
         });
@@ -557,6 +658,7 @@ impl Workspace {
     fn manage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.running
             || self.saving
+            || self.confirming_close
             || self.storage_error.is_some()
             || window.has_active_dialog(cx)
         {
@@ -571,6 +673,7 @@ impl Workspace {
         profiles::open(
             self.store.clone(),
             locked,
+            self.profile_writing.clone(),
             window,
             cx,
             move |store, reset, window, cx| {
@@ -582,18 +685,44 @@ impl Workspace {
     }
 
     fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.running || self.saving || self.confirming_close {
+        if self.confirming_close || self.close_after_run {
             return false;
         }
-        if !self.in_transaction() {
+        if let Some(message) = self.pending_write(cx) {
+            self.confirming_close = true;
+            let answer = window.prompt(
+                PromptLevel::Warning,
+                "Operation in progress",
+                Some(message),
+                &["OK"],
+                cx,
+            );
+            cx.spawn_in(window, async move |view, cx| {
+                let _ = answer.await;
+                let _ = view.update_in(cx, |this, _, cx| {
+                    this.confirming_close = false;
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
+            return false;
+        }
+        if !self.running && !self.in_transaction() {
             return true;
         }
+        let running = self.running;
         self.confirming_close = true;
+        cx.notify();
         let answer = window.prompt(
             PromptLevel::Warning,
-            "Close with an open transaction?",
-            Some("Closing the window disconnects this session and rolls back uncommitted changes."),
-            &["Keep window open", "Discard transaction"],
+            if running { "Stop the query and close?" } else { "Close with an open transaction?" },
+            Some(if running {
+                "Closing disconnects the session. A command already sent may have completed. Uncommitted changes are rolled back."
+            } else {
+                "Closing the window disconnects this session and rolls back uncommitted changes."
+            }),
+            &["Keep window open", if running { "Stop and close" } else { "Discard transaction" }],
             cx,
         );
         cx.spawn_in(window, async move |view, cx| {
@@ -601,13 +730,55 @@ impl Workspace {
             let _ = view.update_in(cx, |this, window, cx| {
                 this.confirming_close = false;
                 if answer == Ok(1) {
-                    this.reset_session(cx);
-                    window.remove_window();
+                    this.close_after_run = true;
+                    if this.running {
+                        this.stop(cx);
+                        let deadline = cx.background_executor().timer(Duration::from_secs(10));
+                        cx.spawn_in(window, async move |view, cx| {
+                            deadline.await;
+                            let _ = view
+                                .update_in(cx, |this, window, cx| this.finish_close(window, cx));
+                        })
+                        .detach();
+                    } else {
+                        this.finish_close(window, cx);
+                    }
                 }
+                cx.notify();
             });
         })
         .detach();
         false
+    }
+
+    fn finish_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_after_run {
+            if self.pending_write(cx).is_some() {
+                self.close_after_run = false;
+                self.request_close(window, cx);
+            } else {
+                self.reset_session(cx);
+                window.remove_window();
+            }
+        }
+    }
+
+    fn pending_write(&self, cx: &App) -> Option<&'static str> {
+        pending_write_message(
+            self.saving,
+            self.profile_writing.get(),
+            self.output.read(cx).is_saving(),
+        )
+    }
+}
+
+fn pending_write_message(selecting: bool, editing: bool, exporting: bool) -> Option<&'static str> {
+    if selecting || editing {
+        Some("Wait for the connection settings to finish saving, then close again.")
+    } else if exporting {
+        Some("Finish or cancel the result download, then close again.")
+    } else {
+        None
     }
 }
 
@@ -647,6 +818,8 @@ impl Render for Workspace {
             .map(|profile| (profile.id.clone(), profile.name.clone()))
             .collect::<Vec<_>>();
         let selected_id = self.store.last_selected_id.clone();
+        let can_refresh =
+            !blocked && !self.catalog_loading && self.transaction == Transaction::Idle;
         let selector = toolbar_button("connection", label)
             .disabled(blocked || self.in_transaction() || self.storage_error.is_some())
             .when_some(tooltip, |button, tooltip| button.tooltip(tooltip));
@@ -670,13 +843,24 @@ impl Render for Workspace {
                         },
                     ));
                 }
-                menu
+                let view = weak.clone();
+                menu.item(
+                    PopupMenuItem::new("Refresh Catalog")
+                        .disabled(!can_refresh)
+                        .on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| this.refresh_catalog(window, cx));
+                        }),
+                )
             }))
         };
         let status = match self.transaction {
-            Transaction::Active => "In transaction",
-            Transaction::Failed => "Transaction failed",
-            _ => "",
+            Transaction::Active => "In transaction".into(),
+            Transaction::Failed => "Transaction failed".into(),
+            _ if self.catalog_loading => "Refreshing catalog…".into(),
+            _ => self
+                .catalog_status
+                .as_ref()
+                .map_or_else(String::new, |error| format!("Catalog: {error}")),
         };
         let available = (window.viewport_size().height - px(46.)).max(px(350.));
         let editor_height = (available * 0.4).clamp(px(145.), available - px(175.));
@@ -687,11 +871,7 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &ManageConnections, window, cx| this.manage(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
-                if this.request_close(window, cx) {
-                    window.remove_window();
-                }
-            }))
+            .on_action(cx.listener(|this, _: &StopSql, _, cx| this.stop(cx)))
             .on_action(cx.listener(|this, _: &ShowSqlCompletions, window, cx| {
                 if !window.has_active_dialog(cx) {
                     this.editor
@@ -731,7 +911,29 @@ impl Render for Workspace {
                             .disabled(blocked || self.storage_error.is_some())
                             .on_click(cx.listener(|this, _, window, cx| this.manage(window, cx))),
                     )
-                    .child(div().flex_1().text_sm().text_color(muted).child(status))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(status),
+                    )
+                    .when_some(self.run_control.as_ref(), |toolbar, control| {
+                        toolbar.child(
+                            toolbar_button(
+                                "stop",
+                                if control.stopped() {
+                                    "Stopping…"
+                                } else {
+                                    "Stop"
+                                },
+                            )
+                            .disabled(control.stopped() || self.confirming_close)
+                            .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                        )
+                    })
                     .child(
                         Button::new("run")
                             .label(if self.running {
@@ -837,5 +1039,22 @@ impl Render for Workspace {
                         ),
                 ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pending_write_message;
+
+    #[test]
+    fn each_store_write_and_export_blocks_close_until_finished() {
+        for (selecting, editing, exporting) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert!(pending_write_message(selecting, editing, exporting).is_some());
+        }
+        assert!(pending_write_message(false, false, false).is_none());
     }
 }

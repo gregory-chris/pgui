@@ -10,7 +10,7 @@ Rust and GPUI are required for v1. macOS is the primary target and the only plat
 
 | Area | Controls and behavior |
 | --- | --- |
-| Toolbar | Saved connection dropdown, **Manage Connections…**, flexible space, **Run ⌘↩**. Show the active profile name and expose the database and host in its tooltip. |
+| Toolbar | Saved connection dropdown with **Refresh Catalog**, **Manage Connections…**, flexible space, **Run ⌘↩**, and **Stop** while a query is running. Show the active profile name and expose the database and host in its tooltip. |
 | Upper pane | Multiline monospaced SQL editor with line numbers, PostgreSQL syntax highlighting, scrolling and an active-statement highlight when there is no selection. |
 | Divider | Drag vertically to resize. **Reset Panel Sizes** restores the default 40% editor / 60% results split, subject to pane minimums. |
 | Lower pane | A compact outcome line with the connection name and elapsed time. Show **Table / JSON** and **Download Results…** when the result has columns. Display the data, command confirmation or error below. |
@@ -89,13 +89,17 @@ Use the innermost recognizable query scope. For v1, support base tables and view
 
 Open the popup while typing an identifier and provide an explicit **Show Completions** editor command for an empty prefix. Match unquoted prefixes case-insensitively and quote inserted identifiers as required by PostgreSQL. Quoted identifier prefixes match case-sensitively. Do not offer completions inside strings or comments. Use ↑/↓ to select, Enter or Tab to accept, and Escape to dismiss. Acceptance replaces the current identifier fragment, preserves the rest of the statement, and never executes SQL. With the popup open, ⌘Enter dismisses it and runs the statement without accepting a suggestion.
 
-Load catalog metadata asynchronously for the active session after the first Run establishes it. Until metadata is available, offer context-appropriate keywords only. Use the session’s search path to resolve unqualified names; explicit schema prefixes can reach accessible relations outside that path. Refresh after schema or search-path changes when the session is idle and outside any explicit transaction. While a transaction is open, use the last snapshot; changes made within that transaction may not appear in completion until it ends. Clear the snapshot on profile switch or session loss, and ignore stale completion responses if the connection, buffer revision or caret has changed. Metadata work must not block typing, overwrite query results or interfere with user transactions.
+Load catalog metadata asynchronously once per live connection, at the first idle opportunity after Run establishes it. Until metadata is available, offer context-appropriate keywords only. Use the session’s search path to resolve unqualified names; explicit schema prefixes can reach accessible relations outside that path. After schema or search-path changes, use **Refresh Catalog** in the connection dropdown while the session is idle. No periodic refresh runs. While a transaction is open, use the last snapshot. Keep the previous snapshot on refresh failure unless the connection was lost. Clear it on profile switch or session loss, and ignore stale completion responses if the connection, buffer revision or caret has changed. Metadata work must not block typing, overwrite query results or interfere with user transactions.
 
 ## 3. Execution and feedback
 
 Capture the selected profile, exact SQL range (selection or active-statement highlight), editor revision and source offsets when Run fires. Execute one command on a background worker using the selected session. Use libpq’s single-command interface, such as `PQexecParams` with zero parameters and text results. Leave the editor responsive. Show **Running…** and disable repeat execution and connection changes until completion. Restore editor focus without changing the current caret or selection.
 
+Use **Stop** or ⌘. to request cancellation. Enforce an app-wide query deadline from dispatch, defaulting to 15 minutes. A new value in **Manage Connections…** applies to the next Run without reconnecting. Stop before dispatch sends nothing. After dispatch, wait for the server’s result: distinguish a confirmed cancellation from a command that completed before cancellation took effect. If the result cannot be confirmed after a short grace period, disconnect, show **Outcome unknown**, and never replay the command.
+
 Keep one live session for the active profile. Use PostgreSQL’s default autocommit behavior and allow explicit `BEGIN`, `COMMIT` and `ROLLBACK` across runs. Show **In transaction** or **Transaction failed** when applicable. Require the user to end an open transaction before switching, deleting or editing the active connection. On window close, confirm before discarding an open transaction.
+
+Close and Quit use the same guard, including while a modal has focus. Confirm before stopping an active query and closing. Wait for a pending profile/settings write or result download before closing; a native save dialog can be canceled.
 
 ### Write queries
 
@@ -154,7 +158,7 @@ SELECT 42 AS id, '{"flags":{"active":true}}'::jsonb AS settings,
 
 Serialize and write off the UI thread. Canceling the save dialog writes nothing; a write failure reports an inline error and leaves the result available. Do not leave a partial destination file.
 
-Target ordinary interactive result sizes for the first release. Buffer the complete result in memory and generate JSON on demand. Large results can consume substantial memory. Leave row limits under the user’s control through SQL.
+Target ordinary interactive result sizes for the first release. Receive rows incrementally and retain a complete in-memory snapshot up to a 64 MiB snapshot budget, including cell text and container overhead. If the budget is exceeded, discard the retained rows and finish reading the command to obtain its real outcome. Report completion and the server count when available, but offer no partial Table, JSON, or download. The app does not rewrite SQL or impose a `LIMIT` on the server. An individual row can still require temporary libpq memory before it can be checked. Generate the JSON preview on demand within a separate 16 MiB output budget; an oversized preview does not disable Table or full downloads of accepted snapshots.
 
 ## 5. Connection manager
 
@@ -171,6 +175,8 @@ Target ordinary interactive result sizes for the first release. Buffer the compl
 
 **Test** validates connection fields and opens a separate temporary connection with the current unsaved values. Use the same connection builder as Run, a five-second connection timeout and `SELECT current_database(), current_user`. Show **Testing…**, then display the resolved database, username and elapsed time or an actionable error inline. Close the temporary connection on completion. Editing a field invalidates its previous test result. Test leaves saved profiles, active session, editor and results untouched. Save is available without a successful test.
 
+**Query timeout (minutes)** is an app-wide setting. **Save Timeout** persists a whole number from 1 to 1440 independently of profile edits.
+
 Saving a new profile selects it when no profile is active. Saving changes to the active profile closes its idle session and clears its results. Deleting the active profile leaves the selector empty until the user picks another.
 
 ### Per-user storage
@@ -180,6 +186,7 @@ Use `~/.pgui/connections.json`, resolved from the current macOS user’s home di
 ```json
 {
   "version": 1,
+  "query_timeout_minutes": 15,
   "last_selected_id": "local",
   "connections": [
     {
@@ -202,11 +209,11 @@ Use `~/.pgui/connections.json`, resolved from the current macOS user’s home di
 }
 ```
 
-Generate a stable unique ID for each new profile. Renaming preserves the ID. A missing file means first launch. On invalid JSON or an unsupported version, show the path and error and preserve the original file. Save through a private temporary file in the same directory followed by atomic rename. Apply profile changes only after the write succeeds. On failure keep the form open with the edits intact.
+Generate a stable unique ID for each new profile. Renaming preserves the ID. A missing file means first launch, and a missing timeout field defaults to 15 minutes. Reject invalid profiles, duplicate IDs and names, invalid JSON, and unsupported versions; show the path and a credential-free error and preserve the original file. Ignore a last selected ID that no longer exists. Use non-following opens and operate on the opened storage directory and files. Save through a private temporary file in the same directory followed by atomic rename. Apply changes only after the write succeeds. On failure keep the form open with the edits intact.
 
 ## 6. Rust implementation and verification
 
-Use GPUI with GPUI Kit for the editor, split layout, dropdown, dialog and virtualized table. Keep SQL boundary detection and completion context analysis independent of GPUI. Run libpq on a worker that owns the session. Return owned result data to the UI. Use Serde for profiles and JSON rendering, preserving field order and numeric precision.
+Use GPUI with GPUI Kit for the editor, split layout, dropdown, dialog and virtualized table. Keep SQL boundary detection and completion context analysis independent of GPUI. Run libpq on a worker that owns the session. Build and bundle libpq 17 or newer for its nonblocking cancellation API; this does not raise the PostgreSQL server version requirement. Return owned result data to the UI. Use Serde for profiles and JSON rendering, preserving field order and numeric precision.
 
 Start implementation planning with a macOS feasibility check: choose a minimum supported macOS version and CPU architecture(s), verify that the GPUI editor can anchor the completion popup at the caret, and decide how libpq is linked and shipped. Confirm the PostgreSQL versions covered by the parser and keyword data.
 
@@ -220,12 +227,13 @@ Start implementation planning with a macOS feasibility check: choose a minimum s
 - [ ] Verify that a blank line before a write filter keeps the filter attached. An ambiguous or incomplete block must never cause a partial write.
 - [ ] Check the autocomplete examples with the caret in the middle and at the end of unfinished SQL. Verify the no-source fallback, schema-qualified and quoted names, alias scoping, and that an unresolved source never suggests unrelated columns.
 - [ ] Accept and dismiss suggestions from the keyboard, including with a partial identifier before the caret. Verify that accepting never executes SQL, ⌘Enter still runs, and strings and comments never show a popup.
-- [ ] Switch between profiles with different schemas while metadata is loading. Verify no names leak across profiles, keyword suggestions work without metadata, and completion refreshes after committed DDL or a search-path change without disrupting an open transaction.
+- [ ] Switch between profiles with different schemas while metadata is loading. Verify no names leak across profiles, keyword suggestions work without metadata, and **Refresh Catalog** sees committed DDL or a search-path change without disrupting an open transaction.
 - [ ] Use a temporary table to test INSERT, UPDATE, DELETE, ALTER TABLE and zero affected rows. Toggle views repeatedly after INSERT RETURNING and verify only one row was inserted.
 - [ ] Check nested JSON, JSON-looking text, duplicate aliases, empty results, SQL null and a high-precision decimal.
 - [ ] Download CSV and JSON from both views. Check headers, duplicate names, quoting, Unicode, offscreen rows and zero-row files. Cancel a save and confirm nothing is written. Toggle views and download after `INSERT … RETURNING`; confirm it ran only once.
 - [ ] At 1024×768, resize the window, panes and columns to their limits and reset the split. Check PostgreSQL syntax colors, pane-local font and wrap controls in the editor and both result views, and keyboard navigation between panes.
 - [ ] Run a slow query and press ⌘Enter repeatedly. Confirm one execution and a responsive window. Verify errors replace old results and a dropped connection causes no automatic replay.
+- [ ] Stop a slow query, test an expiring deadline, and verify a stopped statement inside a transaction can be recovered with `ROLLBACK`. Save a different timeout and verify it persists. Confirm oversized writes report completion without offering partial downloads.
 - [ ] Type, scroll and navigate with the keyboard while catalog work, JSON rendering and result export are in progress. Confirm they do not stall the UI.
 
 ### Technical references

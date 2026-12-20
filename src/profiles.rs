@@ -1,14 +1,23 @@
+use rustix::fs::{AtFlags, Mode, OFlags, open, openat, renameat, unlinkat};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fmt;
-use std::fs::{self, DirBuilder, File, Permissions};
+use std::fs::{DirBuilder, File, Permissions};
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv6Addr};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const VERSION: u64 = 1;
 const DIRECTORY_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
+pub const DEFAULT_TIMEOUT_MINUTES: u32 = 15;
+pub const MAX_TIMEOUT_MINUTES: u32 = 1440;
+
+fn default_timeout() -> u32 {
+    DEFAULT_TIMEOUT_MINUTES
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
@@ -99,10 +108,21 @@ fn valid_host(host: &str) -> bool {
         })
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Store {
     pub last_selected_id: Option<String>,
     pub connections: Vec<Profile>,
+    pub query_timeout_minutes: u32,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self {
+            last_selected_id: None,
+            connections: Vec::new(),
+            query_timeout_minutes: default_timeout(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -110,6 +130,8 @@ struct StoredProfiles<C, I> {
     version: u64,
     last_selected_id: Option<I>,
     connections: C,
+    #[serde(default = "default_timeout")]
+    query_timeout_minutes: u32,
 }
 
 #[derive(Deserialize)]
@@ -153,44 +175,55 @@ impl Store {
     }
 
     fn load_from(path: &Path) -> Result<Self, String> {
-        let directory = storage_directory(path)?;
-        if !private_directory(directory, false)? {
+        let Some(directory) = private_directory(storage_directory(path)?, false)? else {
             return Ok(Self::default());
-        }
-        Ok(read_store(path)?.unwrap_or_default())
+        };
+        Ok(read_store(&directory, file_name(path)?, path)?.unwrap_or_default())
     }
 
     fn save_to(&self, path: &Path) -> Result<(), String> {
-        let directory = storage_directory(path)?;
-        private_directory(directory, true)?;
+        let directory = private_directory(storage_directory(path)?, true)?
+            .ok_or("Connection storage directory is unavailable.")?;
+        let filename = file_name(path)?;
         // Check the existing format before replacing a file the app cannot read.
-        read_store(path)?;
-        let mut temp = tempfile::NamedTempFile::new_in(directory)
-            .map_err(|error| io_error("create a temporary file for", path, &error))?;
-        temp.as_file()
-            .set_permissions(Permissions::from_mode(FILE_MODE))
-            .map_err(|error| io_error("set private permissions for", path, &error))?;
-        {
-            let mut writer = io::BufWriter::new(temp.as_file_mut());
-            serde_json::to_writer_pretty(
-                &mut writer,
-                &StoredProfiles {
-                    version: VERSION,
-                    last_selected_id: self.last_selected_id.as_deref(),
-                    connections: &self.connections,
-                },
-            )
-            .map_err(|error| json_error(path, &error))?;
-            writer
-                .flush()
+        read_store(&directory, filename, path)?;
+        let temporary = format!(".connections-{}.tmp", uuid::Uuid::new_v4());
+        let temp = openat(
+            &directory,
+            temporary.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::from_bits_truncate(FILE_MODE as _),
+        )
+        .map(File::from)
+        .map_err(|error| io_error("create a temporary file for", path, &error.into()))?;
+        let result = (|| {
+            temp.set_permissions(Permissions::from_mode(FILE_MODE))
+                .map_err(|error| io_error("set private permissions for", path, &error))?;
+            {
+                let mut writer = io::BufWriter::new(&temp);
+                serde_json::to_writer_pretty(
+                    &mut writer,
+                    &StoredProfiles {
+                        version: VERSION,
+                        last_selected_id: self.last_selected_id.as_deref(),
+                        connections: &self.connections,
+                        query_timeout_minutes: self.query_timeout_minutes,
+                    },
+                )
+                .map_err(|error| json_error(path, &error))?;
+                writer
+                    .flush()
+                    .map_err(|error| io_error("finish writing", path, &error))?;
+            }
+            temp.sync_all()
                 .map_err(|error| io_error("finish writing", path, &error))?;
+            renameat(&directory, temporary.as_str(), &directory, filename)
+                .map_err(|error| io_error("replace", path, &error.into()))
+        })();
+        if result.is_err() {
+            let _ = unlinkat(&directory, temporary.as_str(), AtFlags::empty());
         }
-        temp.as_file()
-            .sync_all()
-            .map_err(|error| io_error("finish writing", path, &error))?;
-        temp.persist(path)
-            .map_err(|error| io_error("replace", path, &error.error))?;
-        Ok(())
+        result
     }
 }
 
@@ -205,7 +238,12 @@ fn storage_directory(path: &Path) -> Result<&Path, String> {
         .ok_or_else(|| "Could not locate the connection storage directory.".into())
 }
 
-fn private_directory(path: &Path, create: bool) -> Result<bool, String> {
+fn file_name(path: &Path) -> Result<&OsStr, String> {
+    path.file_name()
+        .ok_or_else(|| "Could not locate the connection storage file.".into())
+}
+
+fn private_directory(path: &Path, create: bool) -> Result<Option<File>, String> {
     if create {
         match DirBuilder::new().mode(DIRECTORY_MODE).create(path) {
             Ok(()) => {}
@@ -213,37 +251,54 @@ fn private_directory(path: &Path, create: bool) -> Result<bool, String> {
             Err(error) => return Err(io_error("create directory", path, &error)),
         }
     }
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(io_error("inspect directory", path, &error)),
+    let file = match open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) if !create => return Ok(None),
+        Err(error) => return Err(io_error("open directory", path, &error.into())),
     };
-    if !metadata.is_dir() {
+    let metadata = file
+        .metadata()
+        .map_err(|error| io_error("inspect directory", path, &error))?;
+    if metadata.uid() != rustix::process::geteuid().as_raw() {
         return Err(format!(
-            "Connection storage is not a directory: {}.",
+            "Connection storage directory is not owned by the current user: {}.",
             path.display()
         ));
     }
     if metadata.permissions().mode() & 0o7777 != DIRECTORY_MODE {
-        fs::set_permissions(path, Permissions::from_mode(DIRECTORY_MODE))
+        file.set_permissions(Permissions::from_mode(DIRECTORY_MODE))
             .map_err(|error| io_error("set private permissions for", path, &error))?;
     }
-    Ok(true)
+    Ok(Some(file))
 }
 
-fn read_store(path: &Path) -> Result<Option<Store>, String> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io_error("inspect", path, &error)),
+fn read_store(directory: &File, filename: &OsStr, path: &Path) -> Result<Option<Store>, String> {
+    let file = match openat(
+        directory,
+        filename,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(io_error("open", path, &error.into())),
     };
-    if !metadata.is_file() {
+    let metadata = file
+        .metadata()
+        .map_err(|error| io_error("inspect", path, &error))?;
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+    {
         return Err(format!(
-            "Connection storage is not a regular file: {}.",
+            "Connection storage must be a regular file owned by the current user without hard links: {}.",
             path.display()
         ));
     }
-    let file = File::open(path).map_err(|error| io_error("open", path, &error))?;
     if metadata.permissions().mode() & 0o7777 != FILE_MODE {
         file.set_permissions(Permissions::from_mode(FILE_MODE))
             .map_err(|error| io_error("set private permissions for", path, &error))?;
@@ -257,11 +312,40 @@ fn read_store(path: &Path) -> Result<Option<Store>, String> {
             path.display()
         ));
     }
-    let stored: StoredProfiles<Vec<Profile>, String> =
+    let mut stored: StoredProfiles<Vec<Profile>, String> =
         serde_json::from_str(&bytes).map_err(|error| json_error(path, &error))?;
+    if !(1..=MAX_TIMEOUT_MINUTES).contains(&stored.query_timeout_minutes) {
+        return Err(format!(
+            "Invalid query timeout in {}. Enter 1–{MAX_TIMEOUT_MINUTES} minutes.",
+            path.display()
+        ));
+    }
+    let mut ids = HashSet::new();
+    let mut names = HashSet::new();
+    for (index, profile) in stored.connections.iter_mut().enumerate() {
+        let invalid = |reason: &str| {
+            format!(
+                "Invalid connection profile {} in {}: {reason}",
+                index + 1,
+                path.display(),
+            )
+        };
+        if profile.id.trim().is_empty() || !ids.insert(profile.id.clone()) {
+            return Err(invalid("Expected a nonempty, unique profile ID."));
+        }
+        let name = profile.name.trim();
+        if name.is_empty() || !names.insert(name.to_lowercase()) {
+            return Err(invalid("Expected a nonempty, unique connection name."));
+        }
+        profile.name = name.to_owned();
+        profile
+            .validate_connection()
+            .map_err(|error| invalid(&error))?;
+    }
     Ok(Some(Store {
-        last_selected_id: stored.last_selected_id,
+        last_selected_id: stored.last_selected_id.filter(|id| ids.contains(id)),
         connections: stored.connections,
+        query_timeout_minutes: stored.query_timeout_minutes,
     }))
 }
 
@@ -288,6 +372,7 @@ fn json_error(path: &Path, error: &serde_json::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::symlink;
 
     fn profile() -> Profile {
@@ -447,6 +532,68 @@ mod tests {
         assert!(Store::load_from(&linked_file).is_err());
         assert!(Store::default().save_to(&linked_file).is_err());
         assert_eq!(fs::read(&external)?, b"untouched");
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_store_defaults_timeout_and_preserves_non_uuid_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("connections.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"last_selected_id":"missing","connections":[
+            {"id":"local","name":"Local","host":"localhost","port":5432,"database":"demo"}
+        ]}"#,
+        )?;
+        let mut store = Store::load_from(&path)?;
+        assert_eq!(store.query_timeout_minutes, 15);
+        assert_eq!(store.last_selected_id, None);
+        assert_eq!(store.connections[0].id, "local");
+        store.query_timeout_minutes = 20;
+        store.save_to(&path)?;
+        assert_eq!(Store::load_from(&path)?, store);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_profiles_without_replacing_the_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("connections.json");
+        let good = serde_json::json!({"id":"local","name":"Local","host":"localhost","port":5432,"database":"demo"});
+        for invalid in [
+            serde_json::json!({"id":"local","name":"Other","host":"localhost","port":5432,"database":"demo"}),
+            serde_json::json!({"id":"other","name":" local ","host":"localhost","port":5432,"database":"demo"}),
+            serde_json::json!({"id":"","name":"Other","host":"localhost","port":5432,"database":"demo"}),
+            serde_json::json!({"id":"other","name":"Other","host":"a,b","port":5432,"database":"demo"}),
+            serde_json::json!({"id":"other","name":"Other","host":"localhost","port":0,"database":"demo"}),
+        ] {
+            let file = serde_json::json!({"version":1,"connections":[good, invalid]}).to_string();
+            fs::write(&path, &file)?;
+            assert!(Store::load_from(&path).unwrap_err().contains("profile 2"));
+            assert!(Store::default().save_to(&path).is_err());
+            assert_eq!(fs::read_to_string(&path)?, file);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn open_directory_anchors_file_reads() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let directory = root.path().join("profiles");
+        fs::create_dir(&directory)?;
+        let path = directory.join("connections.json");
+        Store::default().save_to(&path)?;
+        let handle = private_directory(&directory, false)?.ok_or("missing fixture directory")?;
+        fs::rename(&directory, root.path().join("original"))?;
+        fs::create_dir(&directory)?;
+        fs::write(&path, "replacement")?;
+        assert_eq!(
+            read_store(&handle, file_name(&path)?, &path)?,
+            Some(Store::default())
+        );
+        assert_eq!(fs::read_to_string(path)?, "replacement");
         Ok(())
     }
 }

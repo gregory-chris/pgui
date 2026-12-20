@@ -1,5 +1,5 @@
 use crate::{
-    db::{DbError, Session, Transaction},
+    db::{DbError, RunControl, Session, Transaction},
     profiles::Profile,
     results::Snapshot,
     sql::completion::Catalog,
@@ -23,16 +23,23 @@ pub struct Outcome {
     pub transaction: Transaction,
     pub standard_strings: bool,
     pub elapsed: Duration,
+    pub session_id: Option<u64>,
 }
 
 enum Request {
-    Run(Run, smol::channel::Sender<Outcome>),
+    Run(
+        Run,
+        Arc<RunControl>,
+        Duration,
+        smol::channel::Sender<Outcome>,
+    ),
     Catalog(smol::channel::Sender<CatalogRefresh>),
 }
 
 pub enum CatalogRefresh {
     Skipped,
     Loaded(Catalog),
+    Failed(String),
     Disconnected,
 }
 
@@ -45,11 +52,19 @@ impl Worker {
             .name("postgres-session".into())
             .spawn(move || {
                 let mut session = None;
+                let mut session_id = 0_u64;
                 let mut next = None;
                 while let Some(request) = next.take().or_else(|| receiver.recv().ok()) {
                     match request {
-                        Request::Run(run, response) => {
-                            let outcome = execute(&profile, &mut session, run);
+                        Request::Run(run, control, timeout, response) => {
+                            let outcome = execute(
+                                &profile,
+                                &mut session,
+                                &mut session_id,
+                                run,
+                                &control,
+                                timeout,
+                            );
                             let _ = response.try_send(outcome);
                         }
                         Request::Catalog(response) => {
@@ -58,18 +73,23 @@ impl Worker {
                                 let _ = response.try_send(CatalogRefresh::Skipped);
                                 continue;
                             }
-                            let catalog = session
-                                .as_mut()
-                                .filter(|session| session.status() == Transaction::Idle)
-                                .and_then(|session| session.catalog().ok());
-                            let event = if session.as_ref().is_some_and(|session| {
-                                session.status() == Transaction::Disconnected
-                            }) {
-                                CatalogRefresh::Disconnected
-                            } else if let Some(catalog) = catalog {
-                                CatalogRefresh::Loaded(catalog)
-                            } else {
-                                CatalogRefresh::Skipped
+                            let event = match &mut session {
+                                None => CatalogRefresh::Disconnected,
+                                Some(live) if live.status() == Transaction::Disconnected => {
+                                    session = None;
+                                    CatalogRefresh::Disconnected
+                                }
+                                Some(live) if live.status() == Transaction::Idle => {
+                                    match live.catalog() {
+                                        _ if live.status() == Transaction::Disconnected => {
+                                            session = None;
+                                            CatalogRefresh::Disconnected
+                                        }
+                                        Ok(catalog) => CatalogRefresh::Loaded(catalog),
+                                        Err(error) => CatalogRefresh::Failed(error),
+                                    }
+                                }
+                                _ => CatalogRefresh::Skipped,
                             };
                             let _ = response.try_send(event);
                         }
@@ -80,8 +100,13 @@ impl Worker {
         Ok(Self(sender))
     }
 
-    pub fn run(&self, run: Run) -> Result<smol::channel::Receiver<Outcome>, String> {
-        self.request(|response| Request::Run(run, response))
+    pub fn run(
+        &self,
+        run: Run,
+        control: Arc<RunControl>,
+        timeout: Duration,
+    ) -> Result<smol::channel::Receiver<Outcome>, String> {
+        self.request(|response| Request::Run(run, control, timeout, response))
     }
 
     pub fn catalog(&self) -> Result<smol::channel::Receiver<CatalogRefresh>, String> {
@@ -100,20 +125,34 @@ impl Worker {
     }
 }
 
-fn execute(profile: &Profile, session: &mut Option<Session>, run: Run) -> Outcome {
+fn execute(
+    profile: &Profile,
+    session: &mut Option<Session>,
+    session_id: &mut u64,
+    run: Run,
+    control: &RunControl,
+    timeout: Duration,
+) -> Outcome {
     let start = Instant::now();
     let mut standard_strings = run.standard_strings;
     let result = (|| {
+        if control.stopped() {
+            return Err(DbError::not_sent());
+        }
         if session
             .as_ref()
             .is_none_or(|session| session.status() == Transaction::Disconnected)
         {
             *session = Some(Session::connect(profile).map_err(DbError::local)?);
+            *session_id = session_id.wrapping_add(1);
         }
         let session = session
             .as_mut()
             .ok_or_else(|| DbError::local("The database connection is unavailable."))?;
         standard_strings = session.standard_strings();
+        if control.stopped() {
+            return Err(DbError::not_sent());
+        }
         if standard_strings != run.standard_strings {
             return Err(DbError::local(
                 "The server’s string syntax differs from the editor’s previous setting. Review the updated highlight and run again.",
@@ -123,7 +162,7 @@ fn execute(profile: &Profile, session: &mut Option<Session>, run: Run) -> Outcom
             .document
             .get(run.source.clone())
             .ok_or_else(|| DbError::local("The SQL range is no longer valid."))?;
-        let result = session.run(sql);
+        let result = session.run_controlled(sql, control, timeout);
         if session.status() != Transaction::Disconnected {
             standard_strings = session.standard_strings();
         }
@@ -141,6 +180,7 @@ fn execute(profile: &Profile, session: &mut Option<Session>, run: Run) -> Outcom
         transaction,
         standard_strings,
         elapsed: start.elapsed(),
+        session_id: session.as_ref().map(|_| *session_id),
     }
 }
 

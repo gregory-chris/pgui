@@ -1,8 +1,10 @@
-use super::{Session, Transaction, is_streaming_copy, test};
+use super::{Interruption, RunControl, Session, Transaction, is_streaming_copy, test};
 use crate::profiles::Profile;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 // Run with PGUI_TEST_POSTGRES_BIN pointing to a native installation's bin directory.
@@ -264,12 +266,16 @@ fn worker_runs_only_the_selected_write_and_exports_the_captured_result() {
     let execute = |text: &str, source: Range<usize>| {
         let source = sql::selection(text, source, true).unwrap();
         worker
-            .run(Run {
-                document: Arc::from(text),
-                source,
-                revision: 1,
-                standard_strings: true,
-            })
+            .run(
+                Run {
+                    document: Arc::from(text),
+                    source,
+                    revision: 1,
+                    standard_strings: true,
+                },
+                Arc::default(),
+                std::time::Duration::from_secs(30),
+            )
             .unwrap()
             .recv_blocking()
             .unwrap()
@@ -386,4 +392,211 @@ fn session_state_errors_catalog_and_disconnect() {
     let changed = session.run("SET client_encoding TO LATIN1").unwrap_err();
     assert!(!changed.outcome_unknown);
     assert_eq!(session.status(), Transaction::Disconnected);
+}
+
+#[test]
+#[ignore = "requires a native disposable PostgreSQL installation"]
+fn timeout_and_manual_stop_preserve_transaction_state_and_do_not_replay() {
+    use crate::app::{Run, Worker};
+
+    let fixture = Fixture::new();
+    let worker = Worker::spawn(fixture.socket_profile()).unwrap();
+    let send = |sql: &str, control, timeout| {
+        worker
+            .run(
+                Run {
+                    document: Arc::from(sql),
+                    source: 0..sql.len(),
+                    revision: 1,
+                    standard_strings: true,
+                },
+                control,
+                timeout,
+            )
+            .unwrap()
+    };
+    let run = |sql| {
+        send(sql, Arc::default(), Duration::from_secs(10))
+            .recv_blocking()
+            .unwrap()
+    };
+    run("CREATE TEMP TABLE fixture_stop (id int)")
+        .result
+        .unwrap();
+    let already_stopped = Arc::new(RunControl::default());
+    already_stopped.stop();
+    let skipped = send(
+        "INSERT INTO fixture_stop VALUES (1)",
+        already_stopped,
+        Duration::from_secs(10),
+    )
+    .recv_blocking()
+    .unwrap();
+    assert_eq!(
+        skipped.result.unwrap_err().interruption,
+        Some(Interruption::Stopped)
+    );
+
+    run("BEGIN").result.unwrap();
+    let timed_out = send(
+        "SELECT pg_sleep(30)",
+        Arc::default(),
+        Duration::from_millis(150),
+    )
+    .recv_blocking()
+    .unwrap();
+    assert_eq!(timed_out.transaction, Transaction::Failed);
+    let error = timed_out.result.unwrap_err();
+    assert_eq!(error.interruption, Some(Interruption::TimedOut));
+    assert_eq!(error.code.as_deref(), Some("57014"));
+    assert!(!error.outcome_unknown);
+    let recovered = run("ROLLBACK");
+    assert_eq!(recovered.transaction, Transaction::Idle);
+    assert_eq!(timed_out.session_id, recovered.session_id);
+
+    let control = Arc::new(RunControl::default());
+    let stopping = send(
+        "SELECT pg_sleep(30) /* stop fixture */",
+        control.clone(),
+        Duration::from_secs(10),
+    );
+    let mut observer = fixture.socket_session();
+    let start = Instant::now();
+    loop {
+        let active = observer.run(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE pid <> pg_backend_pid() AND state = 'active' AND query LIKE '%/* stop fixture */%'",
+        ).unwrap();
+        if active.rows == [vec![Some("1".into())]] {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "query did not become active"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    control.stop();
+    let stopped = stopping.recv_blocking().unwrap();
+    assert_eq!(stopped.transaction, Transaction::Idle);
+    assert_eq!(
+        stopped.result.unwrap_err().interruption,
+        Some(Interruption::Stopped)
+    );
+
+    let late = Arc::new(RunControl::default());
+    let write = send(
+        "INSERT INTO fixture_stop VALUES (2) RETURNING id",
+        late.clone(),
+        Duration::from_secs(10),
+    )
+    .recv_blocking()
+    .unwrap();
+    assert_eq!(write.result.unwrap().affected, Some(1));
+    late.stop();
+    assert_eq!(
+        run("SELECT id FROM fixture_stop").result.unwrap().rows,
+        [vec![Some("2".into())]]
+    );
+    let lost = run("SELECT pg_terminate_backend(pg_backend_pid())");
+    assert!(lost.result.unwrap_err().outcome_unknown);
+    assert!(lost.session_id.is_none());
+    let reconnected = run("SELECT 1");
+    assert_ne!(reconnected.session_id, stopped.session_id);
+    assert_eq!(reconnected.result.unwrap().rows, [vec![Some("1".into())]]);
+}
+
+#[test]
+#[ignore = "requires a native disposable PostgreSQL installation"]
+fn streamed_results_drain_oversized_writes_and_flush_large_commands() {
+    let fixture = Fixture::new();
+    let mut session = fixture.socket_session();
+    let large_sql = format!("/* {} */ SELECT 7", "x".repeat(12 * 1024 * 1024));
+    assert_eq!(
+        session.run(&large_sql).unwrap().rows,
+        [vec![Some("7".into())]]
+    );
+    drop(large_sql);
+
+    let oversized = session
+        .run("SELECT repeat('x', 1024 * 1024) FROM generate_series(1, 66)")
+        .unwrap();
+    assert!(oversized.too_large);
+    assert!(oversized.rows.is_empty());
+    assert!(oversized.json().is_err());
+
+    session
+        .run("CREATE TEMP TABLE fixture_large (id int)")
+        .unwrap();
+    let oversized_write = session.run(
+        "INSERT INTO fixture_large SELECT generate_series(1, 66) RETURNING repeat('x', 1024 * 1024)",
+    ).unwrap();
+    assert!(oversized_write.too_large);
+    assert_eq!(oversized_write.tag, "INSERT 0 66");
+    assert_eq!(oversized_write.affected, Some(66));
+    assert_eq!(session.status(), Transaction::Idle);
+    assert_eq!(
+        session
+            .run("SELECT count(*) FROM fixture_large")
+            .unwrap()
+            .rows,
+        [vec![Some("66".into())]]
+    );
+}
+
+#[test]
+#[ignore = "requires a native disposable PostgreSQL installation"]
+fn manual_catalog_refresh_uses_the_live_idle_session() {
+    use crate::app::{CatalogRefresh, Run, Worker};
+    let fixture = Fixture::new();
+    let worker = Worker::spawn(fixture.socket_profile()).unwrap();
+    let run = |sql: &str| {
+        worker
+            .run(
+                Run {
+                    document: Arc::from(sql),
+                    source: 0..sql.len(),
+                    revision: 1,
+                    standard_strings: true,
+                },
+                Arc::default(),
+                Duration::from_secs(10),
+            )
+            .unwrap()
+            .recv_blocking()
+            .unwrap()
+    };
+    let refresh = || worker.catalog().unwrap().recv_blocking().unwrap();
+    assert!(matches!(refresh(), CatalogRefresh::Disconnected));
+    let initial = run("SELECT 1");
+    assert!(matches!(refresh(), CatalogRefresh::Loaded(_)));
+    assert_eq!(run("BEGIN").session_id, initial.session_id);
+    run("CREATE TEMP TABLE fixture_catalog (only_here int)")
+        .result
+        .unwrap();
+    assert!(matches!(refresh(), CatalogRefresh::Skipped));
+    run("COMMIT").result.unwrap();
+    let CatalogRefresh::Loaded(catalog) = refresh() else {
+        panic!("catalog refresh failed")
+    };
+    assert!(
+        catalog
+            .relations
+            .iter()
+            .any(|r| r.name == "fixture_catalog" && r.columns == ["only_here"])
+    );
+    run("SELECT pg_terminate_backend(pg_backend_pid())")
+        .result
+        .unwrap_err();
+    assert!(matches!(refresh(), CatalogRefresh::Disconnected));
+    assert_ne!(run("SELECT 1").session_id, initial.session_id);
+    let CatalogRefresh::Loaded(catalog) = refresh() else {
+        panic!("catalog refresh failed")
+    };
+    assert!(
+        catalog
+            .relations
+            .iter()
+            .all(|r| r.name != "fixture_catalog")
+    );
 }

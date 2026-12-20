@@ -1,5 +1,5 @@
 use crate::db;
-use crate::profiles::{Profile, Store};
+use crate::profiles::{MAX_TIMEOUT_MINUTES, Profile, Store};
 use gpui::{App, Entity, Role, SharedString, Subscription, Window, div, prelude::*, px};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, WindowExt as _,
@@ -9,6 +9,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     v_flex,
 };
+use std::{cell::Cell, rc::Rc};
 
 type OnChange = Box<dyn Fn(Store, bool, &mut Window, &mut App)>;
 
@@ -18,6 +19,7 @@ const LABELS: [&str; 5] = ["Name", "Host", "Port", "Database", "Username (option
 pub fn open(
     store: Store,
     locked_id: Option<String>,
+    pending_write: Rc<Cell<bool>>,
     window: &mut Window,
     cx: &mut App,
     on_change: impl Fn(Store, bool, &mut Window, &mut App) + 'static,
@@ -26,7 +28,16 @@ pub fn open(
         return;
     }
 
-    let manager = cx.new(|cx| Manager::new(store, locked_id, Box::new(on_change), window, cx));
+    let manager = cx.new(|cx| {
+        Manager::new(
+            store,
+            locked_id,
+            pending_write,
+            Box::new(on_change),
+            window,
+            cx,
+        )
+    });
     let view = manager.clone();
     let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
         let cancel = view.clone();
@@ -52,16 +63,24 @@ enum Feedback {
     Error(String),
 }
 
+enum Saved {
+    Close,
+    Reload,
+    Timeout,
+}
+
 struct Manager {
     store: Store,
     locked_id: Option<String>,
     selected_id: Option<String>,
     fields: [Entity<InputState>; LABELS.len()],
     password: Entity<TextareaState>,
+    timeout: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
     revision: u64,
     feedback: Option<Feedback>,
     writing: bool,
+    pending_write: Rc<Cell<bool>>,
     closed: bool,
     dialog_id: Option<DialogId>,
     on_change: OnChange,
@@ -71,6 +90,7 @@ impl Manager {
     fn new(
         store: Store,
         locked_id: Option<String>,
+        pending_write: Rc<Cell<bool>>,
         on_change: OnChange,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -87,6 +107,9 @@ impl Manager {
                 .default_value(profile.password.unwrap_or_default());
             password.toggle_masked(window, cx);
             password
+        });
+        let timeout = cx.new(|cx| {
+            InputState::new(window, cx).default_value(store.query_timeout_minutes.to_string())
         });
         let mut subscriptions = Vec::with_capacity(fields.len() + 1);
         for field in &fields {
@@ -107,10 +130,12 @@ impl Manager {
             selected_id,
             fields,
             password,
+            timeout,
             _subscriptions: subscriptions,
             revision: 0,
             feedback: None,
             writing: false,
+            pending_write,
             closed: false,
             dialog_id: None,
             on_change,
@@ -187,7 +212,7 @@ impl Manager {
         let revision = self.revision;
         self.feedback = Some(Feedback::Testing);
         cx.notify();
-        let task = cx.background_spawn(async move { db::test(&profile) });
+        let task = smol::unblock(move || db::test(&profile));
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -231,7 +256,26 @@ impl Manager {
             }
             store.connections.push(profile);
         }
-        self.persist(store, true, window, cx);
+        self.persist(store, Saved::Close, window, cx);
+    }
+
+    fn save_timeout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.writing {
+            return;
+        }
+        let value = self.timeout.read(cx).text().to_string();
+        let Some(minutes) = value
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|value| (1..=MAX_TIMEOUT_MINUTES).contains(value))
+        else {
+            self.invalidate(cx);
+            return self.report_error(format!("Enter 1–{MAX_TIMEOUT_MINUTES} minutes."), cx);
+        };
+        let mut store = self.store.clone();
+        store.query_timeout_minutes = minutes;
+        self.persist(store, Saved::Timeout, window, cx);
     }
 
     fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -276,28 +320,39 @@ impl Manager {
         if store.last_selected_id.as_ref() == Some(id) {
             store.last_selected_id = None;
         }
-        self.persist(store, false, window, cx);
+        self.persist(store, Saved::Reload, window, cx);
     }
 
-    fn persist(&mut self, store: Store, close: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn persist(&mut self, store: Store, saved: Saved, window: &mut Window, cx: &mut Context<Self>) {
         let active_changed = active_profile(&self.store) != active_profile(&store);
         self.writing = true;
+        self.pending_write.set(true);
         self.invalidate(cx);
-        let task = cx.background_spawn(async move { store.save().map(|()| store) });
+        let pending_write = self.pending_write.clone();
+        let task = smol::unblock(move || store.save().map(|()| store));
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
+            pending_write.set(false);
             let _ = this.update_in(cx, |this, window, cx| {
                 this.writing = false;
                 match result {
                     Ok(store) => {
                         this.store = store.clone();
-                        if close {
-                            this.cancel(window, cx);
-                        } else {
-                            let id = active_profile(&store)
-                                .or_else(|| store.connections.first())
-                                .map(|profile| profile.id.clone());
-                            this.load(id, window, cx);
+                        match saved {
+                            Saved::Close => this.cancel(window, cx),
+                            Saved::Reload => {
+                                let id = active_profile(&store)
+                                    .or_else(|| store.connections.first())
+                                    .map(|profile| profile.id.clone());
+                                this.load(id, window, cx);
+                            }
+                            Saved::Timeout => {
+                                this.feedback = Some(Feedback::Connected(format!(
+                                    "Query timeout saved: {} minutes",
+                                    store.query_timeout_minutes
+                                )));
+                                cx.notify();
+                            }
                         }
                         (this.on_change)(store, active_changed, window, cx);
                     }
@@ -413,6 +468,26 @@ impl Render for Manager {
                                         .flex_1()
                                         .min_w_0(),
                                 ),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().text_sm().child("Query timeout (minutes)"))
+                    .child(
+                        Input::new(&self.timeout)
+                            .aria_label("Query timeout (minutes)")
+                            .disabled(self.writing)
+                            .w(px(90.)),
+                    )
+                    .child(
+                        Button::new("save-timeout")
+                            .label("Save Timeout")
+                            .disabled(self.writing)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.save_timeout(window, cx)),
                             ),
                     ),
             )
